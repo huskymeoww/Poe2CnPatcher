@@ -1,0 +1,409 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Text;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using LibBundle3.Records;
+using Poe2CnPatcher.Core.Csd;
+using Poe2CnPatcher.Core.Dat;
+using Poe2CnPatcher.Core.Source;
+using Poe2CnPatcher.Core.Text;
+using Poe2CnPatcher.Core.Ui;
+
+namespace Poe2CnPatcher.Core.Patch;
+
+public sealed class PatchBuildOptions
+{
+    public required string TargetGgpkPath { get; init; }
+
+    public required string OutputZipPath { get; init; }
+
+    public string? CnSourcePath { get; init; }
+
+    public string? SchemaJsonPath { get; init; }
+
+    public string? CustomGlossaryPath { get; init; }
+
+    public bool PatchUiFontSettings { get; init; } = true;
+
+    public bool AutoDownloadSchema { get; init; } = true;
+}
+
+public sealed class PatchBuildReport
+{
+    public string BuiltAtUtc { get; set; } = DateTime.UtcNow.ToString("O");
+    public string Mode { get; set; } = string.Empty;
+    public string? CnSourceDescription { get; set; }
+    public string TargetGgpkPath { get; set; } = string.Empty;
+    public string OutputZipPath { get; set; } = string.Empty;
+    public double ElapsedSeconds { get; set; }
+    public int AutoExtractedGlossaryTerms { get; set; }
+    public int DatTablesProcessed { get; set; }
+    public int DatTablesModified { get; set; }
+    public int DatTablesFromCnSource { get; set; }
+    public int DatCellsFromCnSource { get; set; }
+    public int DatCellsFromFallback { get; set; }
+    public int CsdFilesProcessed { get; set; }
+    public int CsdBlocksFromExternalCn { get; set; }
+    public int CsdBlocksFromBuiltinSc { get; set; }
+    public int CsdBlocksFromFallback { get; set; }
+    public bool UiFontSettingsPatched { get; set; }
+    public int TotalFilesInPatchZip { get; set; }
+    public List<DatMergeStats> TableDetails { get; set; } = [];
+}
+
+public static class PatchBuilder
+{
+    private const string DefaultSchemaUrl = "https://github.com/poe-tool-dev/dat-schema/releases/download/latest/schema.min.json";
+
+    private static readonly JsonSerializerOptions PrettyJson = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static async Task<PatchBuildReport> BuildAsync(PatchBuildOptions options)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+
+        ClientTarget target = ClientTarget.Resolve(options.TargetGgpkPath);
+
+        DatSchemaRegistry? schemaRegistry = await LoadOrFetchSchemaAsync(options.SchemaJsonPath, options.AutoDownloadSchema);
+
+        CnDataSource? cnSource = null;
+        if (!string.IsNullOrWhiteSpace(options.CnSourcePath))
+        {
+            Console.WriteLine($"[国服源] 正在加载外部国服数据源: {options.CnSourcePath}");
+            cnSource = CnDataSource.Load(options.CnSourcePath);
+            Console.WriteLine($"[国服源] 已加载 ({cnSource.SourceKind}): 数据表 {cnSource.DatTables.Count} 张, 词缀文件 {cnSource.CsdFiles.Count} 个");
+        }
+
+        Console.WriteLine($"[提取] 正在以只读模式读取国际服客户端: {target.DisplayPath}");
+        Dictionary<string, byte[]> intlEnTables = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, byte[]> intlTcTables = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, byte[]> intlCsdFiles = new(StringComparer.OrdinalIgnoreCase);
+        byte[]? intlTcUiXml = null;
+        byte[]? intlTencentUiXml = null;
+        HashSet<string> existingAssetsLower = new(StringComparer.OrdinalIgnoreCase);
+
+        using (ClientIndexSession session = target.OpenReadOnly())
+        {
+            int failedPaths = session.Index.ParsePaths();
+            Console.WriteLine($"[提取] 索引解析完成 ({session.Description}): 共 {session.Index.Files.Count:N0} 个文件 (未解析路径 {failedPaths})");
+
+            List<FileRecord> toExtract = [];
+
+            foreach (FileRecord rec in session.Index.Files.Values)
+            {
+                if (rec.Path == null) continue;
+                string p = rec.Path.ToLowerInvariant();
+
+                if (p.StartsWith("art/2dart/fonts/", StringComparison.Ordinal))
+                {
+                    existingAssetsLower.Add(p);
+                }
+
+                if (p.StartsWith("data/balance/traditional chinese/", StringComparison.Ordinal)
+                    && p.EndsWith(".datc64", StringComparison.Ordinal))
+                {
+                    toExtract.Add(rec);
+                    string fileName = Path.GetFileName(p);
+                    if (session.Index.TryGetFile($"data/balance/{fileName}", out FileRecord? enRec) && enRec != null)
+                    {
+                        toExtract.Add(enRec);
+                    }
+                }
+                else if (p.StartsWith("data/statdescriptions/", StringComparison.Ordinal)
+                         && p.EndsWith(".csd", StringComparison.Ordinal))
+                {
+                    toExtract.Add(rec);
+                }
+                else if (p is "metadata/ui/uisettings.traditional chinese.xml" or "metadata/ui/uisettings.tencent.xml")
+                {
+                    toExtract.Add(rec);
+                }
+            }
+
+            LibBundle3.Index.Extract(toExtract, (rec, mem) =>
+            {
+                if (mem == null || rec.Path == null) return false;
+                string p = rec.Path.ToLowerInvariant();
+                if (p.StartsWith("data/balance/traditional chinese/", StringComparison.Ordinal))
+                {
+                    intlTcTables[Path.GetFileNameWithoutExtension(p)] = mem.Value.ToArray();
+                }
+                else if (p.StartsWith("data/balance/", StringComparison.Ordinal))
+                {
+                    intlEnTables[Path.GetFileNameWithoutExtension(p)] = mem.Value.ToArray();
+                }
+                else if (p.StartsWith("data/statdescriptions/", StringComparison.Ordinal))
+                {
+                    intlCsdFiles[p] = mem.Value.ToArray();
+                }
+                else if (p == "metadata/ui/uisettings.traditional chinese.xml")
+                {
+                    intlTcUiXml = mem.Value.ToArray();
+                }
+                else if (p == "metadata/ui/uisettings.tencent.xml")
+                {
+                    intlTencentUiXml = mem.Value.ToArray();
+                }
+                return false;
+            });
+        }
+
+        Console.WriteLine($"[提取] 完成: 繁中表 {intlTcTables.Count} 张, 英文对照表 {intlEnTables.Count} 张, 词缀文件 {intlCsdFiles.Count} 个");
+
+        IEnumerable<byte[]> glossarySources = cnSource != null && cnSource.CsdFiles.Count > 0
+            ? intlCsdFiles.Values.Concat(cnSource.CsdFiles.Values)
+            : intlCsdFiles.Values;
+        OfficialCsdGlossary autoGlossary = CsdLocalizer.ExtractOfficialGlossary(glossarySources);
+        TextLocalizer textLocalizer = new(autoGlossary.SafePhraseTwToCn, options.CustomGlossaryPath, autoGlossary.KeywordToCnLabel);
+        Console.WriteLine($"[术语] 从官方 .csd 自动提炼精确 Keyword 映射 {autoGlossary.KeywordToCnLabel.Count} 条、安全长专有名词 {autoGlossary.SafePhraseTwToCn.Count} 条，总前置规则 {textLocalizer.PreRuleCount} 条");
+
+        Dictionary<string, byte[]> patchFiles = new(StringComparer.OrdinalIgnoreCase);
+        PatchBuildReport report = new()
+        {
+            Mode = cnSource != null ? "CN-Source 精确合并模式（缺失项自动兜底）" : "Offline 离线构建模式（原生官简 CSD + 国服字体 + 术语词典转换）",
+            CnSourceDescription = cnSource?.SourceKind,
+            TargetGgpkPath = target.DisplayPath,
+            OutputZipPath = options.OutputZipPath,
+            AutoExtractedGlossaryTerms = autoGlossary.KeywordToCnLabel.Count + autoGlossary.SafePhraseTwToCn.Count
+        };
+
+        Console.WriteLine("[构建] 正在合并 data/statdescriptions/**/*.csd ...");
+        foreach ((string relPath, byte[] intlBytes) in intlCsdFiles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            byte[]? cnBytes = null;
+            cnSource?.CsdFiles.TryGetValue(relPath, out cnBytes);
+
+            (byte[] patchedCsd, CsdMergeStats stats) = CsdLocalizer.LocalizeToTraditionalSlot(intlBytes, cnBytes, textLocalizer);
+            report.CsdFilesProcessed++;
+            report.CsdBlocksFromExternalCn += stats.FromExternalCnSource;
+            report.CsdBlocksFromBuiltinSc += stats.FromBuiltinSimplifiedChinese;
+            report.CsdBlocksFromFallback += stats.FallbackConvertedFromTc;
+
+            if (!patchedCsd.AsSpan().SequenceEqual(intlBytes))
+            {
+                patchFiles[relPath] = patchedCsd;
+            }
+        }
+        Console.WriteLine($"[构建] .csd 合并完成: 修改 {patchFiles.Count} 个文件 (外部国服块={report.CsdBlocksFromExternalCn}, 国际服自带官简块={report.CsdBlocksFromBuiltinSc}, 兜底转换块={report.CsdBlocksFromFallback})");
+
+        Console.WriteLine("[构建] 正在合并 data/balance/traditional chinese/*.datc64 ...");
+        foreach ((string tableName, byte[] tcBytes) in intlTcTables.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+        {
+            byte[] enBytes = intlEnTables.TryGetValue(tableName, out byte[]? foundEn) ? foundEn : tcBytes;
+            byte[]? cnBytes = null;
+            cnSource?.DatTables.TryGetValue(tableName, out cnBytes);
+
+            (byte[] patchedDat, DatMergeStats stats) = DatMerger.MergeTable(
+                tableName, enBytes, tcBytes, cnBytes, schemaRegistry, textLocalizer);
+
+            report.DatTablesProcessed++;
+            report.TableDetails.Add(stats);
+
+            if (stats.UsedCnSource) report.DatTablesFromCnSource++;
+            report.DatCellsFromCnSource += stats.CellsFromCnSource;
+            report.DatCellsFromFallback += stats.CellsFromFallback;
+
+            if (stats.Modified)
+            {
+                report.DatTablesModified++;
+                patchFiles[$"data/balance/traditional chinese/{tableName}.datc64"] = patchedDat;
+            }
+        }
+        Console.WriteLine($"[构建] .datc64 合并完成: 修改 {report.DatTablesModified}/{report.DatTablesProcessed} 张表 (国服直提单元格={report.DatCellsFromCnSource:N0}, 离线兜底单元格={report.DatCellsFromFallback:N0})");
+
+        if (options.PatchUiFontSettings && intlTcUiXml != null)
+        {
+            byte[]? tencentXml = cnSource?.UiSettingsTencentXml ?? intlTencentUiXml;
+            if (tencentXml != null)
+            {
+                byte[] patchedUi = UiSettingsLocalizer.BuildSimplifiedUiSettings(
+                    intlTcUiXml,
+                    tencentXml,
+                    assetPath => existingAssetsLower.Contains(assetPath));
+                patchFiles["metadata/ui/uisettings.traditional chinese.xml"] = patchedUi;
+                report.UiFontSettingsPatched = true;
+                Console.WriteLine("[构建] 已将国服方正筑紫明朝 + 思源黑体 UI 字体配置融合至 uisettings.traditional chinese.xml");
+            }
+        }
+
+        string? outDir = Path.GetDirectoryName(Path.GetFullPath(options.OutputZipPath));
+        if (!string.IsNullOrEmpty(outDir))
+        {
+            Directory.CreateDirectory(outDir);
+        }
+
+        if (File.Exists(options.OutputZipPath))
+        {
+            File.Delete(options.OutputZipPath);
+        }
+
+        using (ZipArchive archive = ZipFile.Open(options.OutputZipPath, ZipArchiveMode.Create))
+        {
+            foreach ((string internalPath, byte[] data) in patchFiles.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                ZipArchiveEntry entry = archive.CreateEntry(internalPath, CompressionLevel.Optimal);
+                using Stream entryStream = entry.Open();
+                entryStream.Write(data, 0, data.Length);
+            }
+        }
+
+        sw.Stop();
+        report.ElapsedSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2);
+        report.TotalFilesInPatchZip = patchFiles.Count;
+
+        UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+        string baseName = Path.Combine(outDir ?? ".", Path.GetFileNameWithoutExtension(options.OutputZipPath));
+        File.WriteAllText(baseName + ".report.json", JsonSerializer.Serialize(report, PrettyJson), utf8NoBom);
+        File.WriteAllText(baseName + ".extracted-glossary.json",
+            JsonSerializer.Serialize(new
+            {
+                KeywordToCnLabel = autoGlossary.KeywordToCnLabel.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).ToDictionary(kv => kv.Key, kv => kv.Value),
+                SafePhraseTwToCn = autoGlossary.SafePhraseTwToCn.OrderBy(kv => kv.Key, StringComparer.Ordinal).ToDictionary(kv => kv.Key, kv => kv.Value)
+            }, PrettyJson),
+            utf8NoBom);
+
+        Console.WriteLine($"[完成] 补丁包已生成: {options.OutputZipPath} ({new FileInfo(options.OutputZipPath).Length / 1024.0 / 1024.0:F2} MB, 共 {patchFiles.Count} 个文件, 耗时 {report.ElapsedSeconds}s)");
+        return report;
+    }
+
+    private static Task<DatSchemaRegistry?> LoadOrFetchSchemaAsync(string? schemaPath, bool autoDownload)
+        => LoadOrFetchSchemaAsync(schemaPath, autoDownload, httpHandler: null);
+
+    internal static async Task<DatSchemaRegistry?> LoadOrFetchSchemaAsync(
+        string? schemaPath,
+        bool autoDownload,
+        HttpMessageHandler? httpHandler)
+    {
+        bool isExplicitPath = !string.IsNullOrWhiteSpace(schemaPath);
+        string resolvedPath = isExplicitPath
+            ? schemaPath!
+            : Path.Combine(AppContext.BaseDirectory, "schema.min.json");
+
+        if (!isExplicitPath && !File.Exists(resolvedPath) && File.Exists(Path.Combine(Environment.CurrentDirectory, "schema.min.json")))
+        {
+            resolvedPath = Path.Combine(Environment.CurrentDirectory, "schema.min.json");
+        }
+
+        if (autoDownload && !isExplicitPath)
+        {
+            await EnsureLatestSchemaAsync(resolvedPath, httpHandler);
+        }
+        else if (!File.Exists(resolvedPath) && autoDownload)
+        {
+            await EnsureLatestSchemaAsync(resolvedPath, httpHandler);
+        }
+
+        if (!File.Exists(resolvedPath))
+        {
+            Console.WriteLine("[警告] 未提供 schema.min.json，将完全使用双语差分自动列发现器。");
+            return null;
+        }
+
+        DatSchemaRegistry reg = DatSchemaRegistry.LoadFromFile(resolvedPath);
+        Console.WriteLine($"[Schema] 已加载 PoE2 表定义: {reg.Count} 张 ({resolvedPath})");
+        return reg;
+    }
+
+    internal static async Task EnsureLatestSchemaAsync(string resolvedPath, HttpMessageHandler? httpHandler)
+    {
+        bool localExists = File.Exists(resolvedPath);
+        using HttpClient http = httpHandler != null
+            ? new HttpClient(httpHandler, disposeHandler: false)
+            : new HttpClient();
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Poe2CnPatcher/1.4");
+
+        if (localExists)
+        {
+            try
+            {
+                using CancellationTokenSource headCts = new(TimeSpan.FromSeconds(6));
+                using HttpRequestMessage headReq = new(HttpMethod.Head, DefaultSchemaUrl);
+                using HttpResponseMessage headResp = await http.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, headCts.Token);
+                if (!headResp.IsSuccessStatusCode)
+                {
+                    Console.WriteLine($"[Schema] 检查更新跳过 (HTTP {(int)headResp.StatusCode})，继续使用本地 schema.min.json");
+                    return;
+                }
+
+                long? remoteLen = headResp.Content.Headers.ContentLength;
+                DateTimeOffset? remoteLastMod = headResp.Content.Headers.LastModified;
+                FileInfo localInfo = new(resolvedPath);
+
+                bool sizeMatches = remoteLen.HasValue && localInfo.Length == remoteLen.Value;
+                bool dateUpToDate = remoteLastMod.HasValue && localInfo.LastWriteTimeUtc >= remoteLastMod.Value.UtcDateTime.AddSeconds(-2);
+
+                if (sizeMatches && (!remoteLastMod.HasValue || dateUpToDate))
+                {
+                    Console.WriteLine("[Schema] 本地 schema.min.json 已是最新版本。");
+                    return;
+                }
+
+                Console.WriteLine("[Schema] 检测到 poe-tool-dev/dat-schema 有新版表定义，正在自动更新...");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Schema] 检查更新跳过 ({ex.Message})，继续使用本地 schema.min.json");
+                return;
+            }
+        }
+        else
+        {
+            Console.WriteLine("[Schema] 本地未找到 schema.min.json，正在从 poe-tool-dev/dat-schema 自动拉取...");
+        }
+
+        try
+        {
+            using CancellationTokenSource getCts = new(TimeSpan.FromSeconds(localExists ? 15 : 30));
+            using HttpResponseMessage resp = await http.GetAsync(DefaultSchemaUrl, HttpCompletionOption.ResponseContentRead, getCts.Token);
+            resp.EnsureSuccessStatusCode();
+            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(getCts.Token);
+            DateTimeOffset? remoteLastMod = resp.Content.Headers.LastModified;
+
+            string jsonText = Encoding.UTF8.GetString(bytes);
+            DatSchemaRegistry validated = DatSchemaRegistry.LoadFromJson(jsonText);
+            if (validated.Count == 0)
+            {
+                throw new InvalidDataException("下载的 schema.min.json 不包含任何有效 PoE2 表定义。");
+            }
+
+            string? dir = Path.GetDirectoryName(Path.GetFullPath(resolvedPath));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            string tmpPath = resolvedPath + ".tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(tmpPath, bytes);
+                if (remoteLastMod.HasValue)
+                {
+                    File.SetLastWriteTimeUtc(tmpPath, remoteLastMod.Value.UtcDateTime);
+                }
+                File.Move(tmpPath, resolvedPath, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                }
+                catch
+                {
+                }
+                throw;
+            }
+
+            Console.WriteLine(localExists
+                ? $"[Schema] 已更新至最新版 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}"
+                : $"[Schema] 下载成功 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine(localExists
+                ? $"[Schema] 自动更新失败 ({ex.Message})，继续使用本地 schema.min.json"
+                : $"[警告] 自动下载 schema.min.json 失败 ({ex.Message})，将回退使用纯双语差分自动列发现器。");
+        }
+    }
+}
