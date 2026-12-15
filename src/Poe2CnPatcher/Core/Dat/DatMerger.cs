@@ -86,13 +86,34 @@ public static class DatMerger
                     }
 
                     string[]? newArr = null;
+                    bool arrFromCn = false;
                     if (cnCol != null && cnCol.IsArray)
                     {
                         string[] cnArr = cnDat!.ReadStringArray(cnRow, cnCol.Offset);
                         if (cnArr.Length == origArr.Length && cnArr.Any(s => s.Length > 0))
                         {
-                            newArr = cnArr;
-                            fromCn++;
+                            string[] mergedArr = new string[origArr.Length];
+                            bool usedAnyCnElement = false;
+                            for (int i = 0; i < origArr.Length; i++)
+                            {
+                                string cnElem = cnArr[i];
+                                if (!string.IsNullOrEmpty(cnElem) && !ShouldRejectCnOverride(tableName, origArr[i], cnElem))
+                                {
+                                    mergedArr[i] = cnElem;
+                                    usedAnyCnElement = true;
+                                }
+                                else
+                                {
+                                    mergedArr[i] = fallbackLocalizer.ConvertGameText(origArr[i]);
+                                }
+                            }
+
+                            if (usedAnyCnElement)
+                            {
+                                newArr = mergedArr;
+                                arrFromCn = true;
+                                fromCn++;
+                            }
                         }
                     }
 
@@ -124,7 +145,7 @@ public static class DatMerger
                     {
                         builder.SetStringArray(r, col.Offset, newArr);
                     }
-                    else if (cnCol == null)
+                    else if (!arrFromCn)
                     {
                         unchanged++;
                     }
@@ -144,7 +165,7 @@ public static class DatMerger
                     if (cnCol != null && !cnCol.IsArray)
                     {
                         string cnVal = cnDat!.ReadString(cnRow, cnCol.Offset);
-                        if (!string.IsNullOrEmpty(cnVal))
+                        if (!string.IsNullOrEmpty(cnVal) && !ShouldRejectCnOverride(tableName, origVal, cnVal))
                         {
                             newVal = cnVal;
                             takenFromCn = true;
@@ -358,5 +379,106 @@ public static class DatMerger
         }
 
         return colMap;
+    }
+
+    internal static bool ShouldRejectCnOverride(string tableName, string intlTcVal, string cnVal)
+    {
+        if (string.IsNullOrEmpty(cnVal) || string.IsNullOrEmpty(intlTcVal))
+        {
+            return false;
+        }
+
+        if (tableName.Equals("commands", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!ContainsCjk(intlTcVal))
+        {
+            return false;
+        }
+
+        if (IsDevPlaceholder(cnVal) && !IsDevPlaceholder(intlTcVal))
+        {
+            return true;
+        }
+
+        if (!ContainsCjk(cnVal) && ContainsAsciiLetter(cnVal))
+        {
+            if (IsShortUpperAcronym(cnVal))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsDevPlaceholder(string value)
+    {
+        if (value.Contains("[DNT", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("[UNUSED", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("Placeholder", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string trimmed = value.Trim();
+        return trimmed.Equals("WIP", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("TEMP", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("TBD", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("TODO", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("N/A", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("NAME", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("RENAME ME", StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals("DESCRIBE ME", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsShortUpperAcronym(string value)
+    {
+        ReadOnlySpan<char> trimmed = value.AsSpan().Trim();
+        if (trimmed.Length == 0 || trimmed.Length > 3)
+        {
+            return false;
+        }
+
+        bool hasLetter = false;
+        foreach (char c in trimmed)
+        {
+            if (c is >= 'A' and <= 'Z')
+            {
+                hasLetter = true;
+            }
+            else if (c is < '0' or > '9')
+            {
+                return false;
+            }
+        }
+        return hasLetter;
+    }
+
+    private static bool ContainsCjk(string value)
+    {
+        foreach (char c in value)
+        {
+            if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool ContainsAsciiLetter(string value)
+    {
+        foreach (char c in value)
+        {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -4,12 +4,9 @@ using System.Runtime.Intrinsics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using LibBundle3;
-using LibBundle3.Records;
-using LibBundledGGPK3;
 using LibGGPK3.Records;
+using Poe2CnPatcher.Core.Bundles;
 using Poe2CnPatcher.Core.Source;
-using BundleFileRecord = LibBundle3.Records.FileRecord;
 using GgpkFileRecord = LibGGPK3.Records.FileRecord;
 
 namespace Poe2CnPatcher.Core.Patch;
@@ -80,6 +77,46 @@ public static class GgpkPatcher
         }
     }
 
+    public static bool RestoreIfCurrentlyPatched(string targetPath)
+        => RestoreIfCurrentlyPatchedCore(targetPath, skipProcessCheck: false);
+
+    internal static bool RestoreIfCurrentlyPatchedCore(string targetPath, bool skipProcessCheck)
+    {
+        ClientTarget target = ClientTarget.Resolve(targetPath);
+        string backupDir = Path.Combine(target.GameRootDir, BackupFolderName);
+        string backupIndexPath = Path.Combine(backupDir, OriginalIndexFileName);
+        string backupMetaPath = Path.Combine(backupDir, BackupMetaFileName);
+
+        if (!File.Exists(backupIndexPath) || !File.Exists(backupMetaPath))
+        {
+            return false;
+        }
+
+        GgpkBackupMetadata? meta = LoadBackupMetadata(backupMetaPath);
+        if (meta == null || string.IsNullOrEmpty(meta.LastPatchedIndexSha256))
+        {
+            return false;
+        }
+
+        string currentSha = target.IsLooseBundles2
+            ? ComputeSha256Hex(File.ReadAllBytes(target.IndexFilePath!))
+            : ReadCurrentIndexContentSha256ReadOnly(target.GgpkPath!);
+
+        if (!string.Equals(currentSha, meta.LastPatchedIndexSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!skipProcessCheck)
+        {
+            EnsureGameNotRunning();
+        }
+
+        Console.WriteLine("[预处理] 检测到当前客户端已应用旧版补丁，先自动还原至纯净原版快照后再提取构建...");
+        RestoreOriginalCore(targetPath, skipProcessCheck);
+        return true;
+    }
+
     public static int ApplyPatchZip(string targetPath, string patchZipPath)
         => ApplyPatchZipCore(targetPath, patchZipPath, skipProcessCheck: false);
 
@@ -145,7 +182,7 @@ public static class GgpkPatcher
             throw new InvalidOperationException($"补丁 ZIP 为空: {patchZipPath}");
         }
 
-        Console.WriteLine($"[注入] 正在打开 Content.ggpk (读写模式): {ggpkPath}");
+        Console.WriteLine($"[注入] 正在打开 Content.ggpk (读写模式，引擎: {OodleCodec.ActiveEngineSummary}): {ggpkPath}");
 
         int replacedCount;
         string patchedIndexContentSha256;
@@ -153,15 +190,14 @@ public static class GgpkPatcher
         string origBundles2Hex;
         int origBundles2ChildCount;
         Vector256<byte> origIndexHash;
+        Vector256<byte> origBundles2Hash;
         Dictionary<string, string> preservedSubDirs = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, Vector256<byte>> preservedSubDirVectors = new(StringComparer.OrdinalIgnoreCase);
         List<HostBundleBackupEntry> usedHostBackups = [];
         (string Path, byte[] ExpectedBytes) verifySample;
 
-        using (BundledGGPK ggpk = new(ggpkPath, parsePathsInIndex: false))
+        using (LibGGPK3.GGPK ggpk = new(ggpkPath))
         {
-            ggpk.Index.ParsePaths();
-
             DirectoryRecord bundles2Dir = GetBundles2Directory(ggpk);
             GgpkFileRecord ggpkIndexRecord = GetGgpkIndexFileRecord(bundles2Dir);
 
@@ -175,9 +211,12 @@ public static class GgpkPatcher
             string currentIndexActualSha = ComputeSha256Hex(currentIndexBytes);
             origIndexHash = BytesToVector256(SHA256.HashData(currentIndexBytes));
             origIndexHex = Vector256ToHex(origIndexHash);
-            Vector256<byte> origBundles2Hash = bundles2Dir.Hash;
+            origBundles2Hash = bundles2Dir.Hash;
             origBundles2Hex = Vector256ToHex(origBundles2Hash);
             origBundles2ChildCount = bundles2Dir.Count;
+
+            ManagedBundleIndex index = ManagedBundleIndex.Load(currentIndexBytes, new GgpkBundleProvider(bundles2Dir));
+            index.ParsePaths();
 
             bool backupMatchesCurrent = existingMeta != null
                 && string.Equals(existingMeta.OriginalIndexSha256, currentIndexActualSha, StringComparison.OrdinalIgnoreCase)
@@ -200,11 +239,11 @@ public static class GgpkPatcher
                 };
             }
 
-            List<(string Path, BundleFileRecord Record, byte[] Data)> validItems = [];
+            List<(string Path, ManagedFileRecord Record, byte[] Data)> validItems = [];
             int skippedEntries = 0;
             foreach ((string path, byte[] data) in zipPayloads)
             {
-                if (ggpk.Index.TryGetFile(path, out BundleFileRecord? fileRec) && fileRec != null)
+                if (index.TryGetFile(path, out ManagedFileRecord? fileRec) && fileRec != null)
                 {
                     validItems.Add((path, fileRec, data));
                 }
@@ -221,16 +260,16 @@ public static class GgpkPatcher
 
             verifySample = (validItems[0].Path, validItems[0].Data);
 
-            List<BundleRecord> candidateHosts = SelectCandidateHostBundles(ggpk, bundles2Dir);
+            List<ManagedBundleRecord> candidateHosts = SelectCandidateHostBundles(index, bundles2Dir);
             if (candidateHosts.Count == 0)
             {
                 throw new InvalidOperationException("未能在 Content.ggpk 的 Bundles2 二级子目录中找到可用的官方宿主 Bundle。");
             }
 
-            List<(BundleRecord Host, List<(string Path, BundleFileRecord Record, byte[] Data)> Items)> hostAssignments =
+            List<(ManagedBundleRecord Host, List<(string Path, ManagedFileRecord Record, byte[] Data)> Items)> hostAssignments =
                 AssignItemsToHostBundles(validItems, candidateHosts);
 
-            foreach ((BundleRecord host, _) in hostAssignments)
+            foreach ((ManagedBundleRecord host, _) in hostAssignments)
             {
                 string subDirName = GetTopSubDirectoryName(host.Path);
                 if (!preservedSubDirVectors.ContainsKey(subDirName))
@@ -247,10 +286,10 @@ public static class GgpkPatcher
             Console.WriteLine(
                 $"[注入] 准备写入 {validItems.Count} 个汉化文件 (跳过非匹配条目 {skippedEntries} 个)，复用 {hostAssignments.Count} 个官方二级目录宿主 Bundle...");
 
-            List<(BundleFileRecord FileRec, BundleRecord HostRec, int Offset, int Size)> pendingRedirects = [];
+            List<(ManagedFileRecord FileRec, ManagedBundleRecord HostRec, int Offset, int Size)> pendingRedirects = [];
             int hostIdx = 0;
 
-            foreach ((BundleRecord hostRec, var items) in hostAssignments)
+            foreach ((ManagedBundleRecord hostRec, var items) in hostAssignments)
             {
                 string relPath = hostRec.Path.Replace('\\', '/').TrimStart('/');
                 if (!bundles2Dir.TryFindNode(relPath, out TreeNode? hostNode) || hostNode is not GgpkFileRecord hostFileRecord)
@@ -278,37 +317,28 @@ public static class GgpkPatcher
                     Console.WriteLine($"[备份] 已备份宿主 Bundle: Bundles2/{relPath} ({origHostCompressed.Length / 1024.0:F1} KB) -> {hostBakFileName}");
                 }
 
-                if (!hostRec.TryGetBundle(out Bundle? hostBundle) || hostBundle == null)
+                byte[] origUncompressed = BundleCodec.DecompressAll(origHostCompressed);
+                long totalNewSize = origUncompressed.Length + items.Sum(x => (long)x.Data.Length);
+                if (totalNewSize > int.MaxValue)
                 {
-                    throw new InvalidOperationException($"无法打开宿主 Bundle 进行读写: {relPath}");
+                    throw new InvalidOperationException($"宿主 Bundle 未压缩体积超出限制: {totalNewSize}");
                 }
 
-                using (hostBundle)
+                using MemoryStream merged = new((int)totalNewSize);
+                merged.Write(origUncompressed, 0, origUncompressed.Length);
+
+                foreach ((_, ManagedFileRecord fileRec, byte[] data) in items)
                 {
-                    byte[] origUncompressed = hostBundle.ReadWithoutCache();
-                    long totalNewSize = origUncompressed.Length + items.Sum(x => (long)x.Data.Length);
-                    if (totalNewSize > int.MaxValue)
-                    {
-                        throw new InvalidOperationException($"宿主 Bundle 未压缩体积超出限制: {totalNewSize}");
-                    }
-
-                    using MemoryStream merged = new((int)totalNewSize);
-                    merged.Write(origUncompressed, 0, origUncompressed.Length);
-
-                    foreach ((_, BundleFileRecord fileRec, byte[] data) in items)
-                    {
-                        int offset = (int)merged.Position;
-                        merged.Write(data, 0, data.Length);
-                        pendingRedirects.Add((fileRec, hostRec, offset, data.Length));
-                    }
-
-                    hostBundle.Save(
-                        merged.GetBuffer().AsSpan(0, (int)merged.Length),
-                        Oodle.Compressor.Mermaid,
-                        Oodle.CompressionLevel.Normal);
+                    int offset = (int)merged.Position;
+                    merged.Write(data, 0, data.Length);
+                    pendingRedirects.Add((fileRec, hostRec, offset, data.Length));
                 }
 
-                string patchedHostSha = ComputeSha256Hex(hostFileRecord.Read());
+                byte[] patchedHostCompressed = BundleCodec.Compress(merged.GetBuffer().AsSpan(0, (int)merged.Length));
+                hostFileRecord.Write(patchedHostCompressed);
+                hostRec.UncompressedSize = (int)merged.Length;
+
+                string patchedHostSha = ComputeSha256Hex(patchedHostCompressed);
                 usedHostBackups.Add(new HostBundleBackupEntry
                 {
                     RelativePath = relPath,
@@ -319,33 +349,38 @@ public static class GgpkPatcher
                 });
             }
 
-            foreach ((BundleFileRecord fileRec, BundleRecord hostRec, int offset, int size) in pendingRedirects)
+            foreach ((ManagedFileRecord fileRec, ManagedBundleRecord hostRec, int offset, int size) in pendingRedirects)
             {
                 fileRec.Redirect(hostRec, offset, size);
             }
 
             replacedCount = pendingRedirects.Count;
-            ggpk.Index.Save(Oodle.Compressor.Mermaid, Oodle.CompressionLevel.Normal);
+            byte[] patchedIndexBytes = index.SerializeAndCompress();
+            patchedIndexContentSha256 = ComputeSha256Hex(patchedIndexBytes);
+            ggpkIndexRecord.Write(patchedIndexBytes, origIndexHash);
+            Console.WriteLine($"[防覆写] 已保持 Bundles2/_.index.bin 原版校验哈希 ({origIndexHex[..12]}...)，实际新索引内容已写入 ({patchedIndexBytes.Length / 1024.0 / 1024.0:F2} MB)");
         }
 
         using (LibGGPK3.GGPK hashGgpk = new(ggpkPath))
         {
             DirectoryRecord bundles2Dir = GetBundles2Directory(hashGgpk);
-            GgpkFileRecord ggpkIndexRecord = GetGgpkIndexFileRecord(bundles2Dir);
 
             foreach ((string subDirName, Vector256<byte> origSubHash) in preservedSubDirVectors)
             {
                 if (bundles2Dir.TryFindNode(subDirName, out TreeNode? subNode) && subNode is DirectoryRecord subDir)
                 {
-                    WriteDirectoryHashChecked(hashGgpk, subDir, origSubHash);
+                    if (subDir.Hash != origSubHash)
+                    {
+                        WriteDirectoryHashChecked(hashGgpk, subDir, origSubHash);
+                    }
                     Console.WriteLine($"[防覆写] 已保持二级目录 Bundles2/{subDirName} 原版校验哈希 ({Vector256ToHex(origSubHash)[..12]}...)");
                 }
             }
 
-            byte[] patchedIndexBytes = ggpkIndexRecord.Read();
-            patchedIndexContentSha256 = ComputeSha256Hex(patchedIndexBytes);
-            ggpkIndexRecord.Write(patchedIndexBytes, origIndexHash);
-            Console.WriteLine($"[防覆写] 已保持 Bundles2/_.index.bin 原版校验哈希 ({origIndexHex[..12]}...)，实际新索引内容已写入 ({patchedIndexBytes.Length / 1024.0 / 1024.0:F2} MB)");
+            if (bundles2Dir.Hash != origBundles2Hash)
+            {
+                WriteDirectoryHashChecked(hashGgpk, bundles2Dir, origBundles2Hash);
+            }
         }
 
         existingMeta!.LastPatchedAtUtc = DateTime.UtcNow.ToString("O");
@@ -416,6 +451,34 @@ public static class GgpkPatcher
         if (meta != null && !string.Equals(meta.OriginalIndexSha256, backupSha, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException("备份文件 original_index.bin 哈希校验失败，已中止还原以保护客户端！");
+        }
+
+        string currentIndexSha = ReadCurrentIndexContentSha256ReadOnly(ggpkPath);
+        if (meta != null)
+        {
+            bool matchesLastPatched = !string.IsNullOrEmpty(meta.LastPatchedIndexSha256)
+                && string.Equals(currentIndexSha, meta.LastPatchedIndexSha256, StringComparison.OrdinalIgnoreCase);
+            bool matchesOriginal = string.Equals(currentIndexSha, meta.OriginalIndexSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesLastPatched && !matchesOriginal)
+            {
+                if (meta.HostBundleBackups.Count > 0)
+                {
+                    RestoreStaleHostBundlesIfNeeded(ggpkPath, backupDir, meta);
+                    File.WriteAllText(backupMetaPath, JsonSerializer.Serialize(meta, PrettyJson), Encoding.UTF8);
+                }
+
+                throw new InvalidOperationException(
+                    "检测到当前 Content.ggpk 与上次汉化记录不一致（游戏可能已官方更新或被其他工具修改）。" +
+                    "为避免旧版备份覆盖新版客户端导致报错（如 Data file too small），已中止还原。\n" +
+                    "请删除游戏目录下的 Poe2CnPatcher.bak 文件夹并运行 PackCheck.exe（或启动官方启动器修复）恢复纯净原版。");
+            }
+
+            if (matchesOriginal && string.IsNullOrEmpty(meta.LastPatchedIndexSha256))
+            {
+                Console.WriteLine("[完成] 当前 Content.ggpk 已是官方原版，无需重复还原。");
+                return;
+            }
         }
 
         Console.WriteLine("[还原] 正在打开 Content.ggpk 并恢复官方原版索引与宿主 Bundle ...");
@@ -545,7 +608,7 @@ public static class GgpkPatcher
             throw new InvalidOperationException($"补丁 ZIP 为空: {patchZipPath}");
         }
 
-        Console.WriteLine($"[注入] 正在读取 Steam / Epic 散包目录: {bundles2Dir}");
+        Console.WriteLine($"[注入] 正在读取 Steam / Epic 散包目录（引擎: {OodleCodec.ActiveEngineSummary}）: {bundles2Dir}");
 
         byte[] currentIndexBytes = File.ReadAllBytes(indexFilePath);
         string currentIndexActualSha = ComputeSha256Hex(currentIndexBytes);
@@ -579,128 +642,109 @@ public static class GgpkPatcher
         List<(string DiskPath, byte[] CompressedBytes)> pendingHostWrites = [];
         (string Path, byte[] ExpectedBytes) verifySample;
 
-        using (MemoryStream indexMs = new(currentIndexBytes.Length + 65536))
+        ManagedBundleIndex index = ManagedBundleIndex.Load(currentIndexBytes, new DirectoryBundleProvider(bundles2Dir));
+        index.ParsePaths();
+
+        List<(string Path, ManagedFileRecord Record, byte[] Data)> validItems = [];
+        int skippedEntries = 0;
+        foreach ((string path, byte[] data) in zipPayloads)
         {
-            indexMs.Write(currentIndexBytes, 0, currentIndexBytes.Length);
-            indexMs.Position = 0;
-
-            DriveBundleFactory factory = new(bundles2Dir);
-            using LibBundle3.Index index = new(indexMs, leaveOpen: true, parsePaths: false, factory);
-            index.ParsePaths();
-
-            List<(string Path, BundleFileRecord Record, byte[] Data)> validItems = [];
-            int skippedEntries = 0;
-            foreach ((string path, byte[] data) in zipPayloads)
+            if (index.TryGetFile(path, out ManagedFileRecord? fileRec) && fileRec != null)
             {
-                if (index.TryGetFile(path, out BundleFileRecord? fileRec) && fileRec != null)
-                {
-                    validItems.Add((path, fileRec, data));
-                }
-                else
-                {
-                    skippedEntries++;
-                }
+                validItems.Add((path, fileRec, data));
             }
-
-            if (validItems.Count == 0)
+            else
             {
-                throw new InvalidOperationException("补丁 ZIP 中没有任何文件匹配当前 Bundles2\\_.index.bin 索引，已取消注入。");
+                skippedEntries++;
             }
-
-            verifySample = (validItems[0].Path, validItems[0].Data);
-
-            List<BundleRecord> candidateHosts = SelectCandidateHostBundlesForLoose(index, bundles2Dir);
-            if (candidateHosts.Count == 0)
-            {
-                throw new InvalidOperationException("未能在 Bundles2 目录中找到可用的官方宿主 Bundle 文件。");
-            }
-
-            List<(BundleRecord Host, List<(string Path, BundleFileRecord Record, byte[] Data)> Items)> hostAssignments =
-                AssignItemsToHostBundles(validItems, candidateHosts);
-
-            Console.WriteLine(
-                $"[注入] 准备写入 {validItems.Count} 个汉化文件 (跳过非匹配条目 {skippedEntries} 个)，复用 {hostAssignments.Count} 个官方宿主 Bundle...");
-
-            List<(BundleFileRecord FileRec, BundleRecord HostRec, int Offset, int Size)> pendingRedirects = [];
-            int hostIdx = 0;
-
-            foreach ((BundleRecord hostRec, var items) in hostAssignments)
-            {
-                string relPath = hostRec.Path.Replace('\\', '/').TrimStart('/');
-                string hostDiskPath = ResolveLooseBundleDiskPath(bundles2Dir, relPath);
-
-                byte[] origHostCompressed = File.ReadAllBytes(hostDiskPath);
-                string origHostSha = ComputeSha256Hex(origHostCompressed);
-                string hostBakFileName = $"host_{hostIdx++}.bundle.bin";
-                string hostBakPath = Path.Combine(backupDir, hostBakFileName);
-
-                HostBundleBackupEntry? existingHostBak = existingMeta?.HostBundleBackups.FirstOrDefault(h =>
-                    string.Equals(h.RelativePath, relPath, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(h.OriginalSha256, origHostSha, StringComparison.OrdinalIgnoreCase)
-                    && File.Exists(Path.Combine(backupDir, h.BackupFileName)));
-
-                if (existingHostBak != null)
-                {
-                    hostBakFileName = existingHostBak.BackupFileName;
-                }
-                else
-                {
-                    File.WriteAllBytes(hostBakPath, origHostCompressed);
-                    Console.WriteLine($"[备份] 已备份宿主 Bundle: Bundles2/{relPath} ({origHostCompressed.Length / 1024.0:F1} KB) -> {hostBakFileName}");
-                }
-
-                using MemoryStream hostMs = new(origHostCompressed.Length + 65536);
-                hostMs.Write(origHostCompressed, 0, origHostCompressed.Length);
-                hostMs.Position = 0;
-
-                using (Bundle hostBundle = new(hostMs, leaveOpen: true, hostRec))
-                {
-                    byte[] origUncompressed = hostBundle.ReadWithoutCache();
-                    long totalNewSize = origUncompressed.Length + items.Sum(x => (long)x.Data.Length);
-                    if (totalNewSize > int.MaxValue)
-                    {
-                        throw new InvalidOperationException($"宿主 Bundle 未压缩体积超出限制: {totalNewSize}");
-                    }
-
-                    using MemoryStream merged = new((int)totalNewSize);
-                    merged.Write(origUncompressed, 0, origUncompressed.Length);
-
-                    foreach ((_, BundleFileRecord fileRec, byte[] data) in items)
-                    {
-                        int offset = (int)merged.Position;
-                        merged.Write(data, 0, data.Length);
-                        pendingRedirects.Add((fileRec, hostRec, offset, data.Length));
-                    }
-
-                    hostBundle.Save(
-                        merged.GetBuffer().AsSpan(0, (int)merged.Length),
-                        Oodle.Compressor.Mermaid,
-                        Oodle.CompressionLevel.Normal);
-                }
-
-                byte[] patchedHostCompressed = hostMs.ToArray();
-                pendingHostWrites.Add((hostDiskPath, patchedHostCompressed));
-
-                usedHostBackups.Add(new HostBundleBackupEntry
-                {
-                    RelativePath = relPath,
-                    BackupFileName = hostBakFileName,
-                    OriginalSha256 = origHostSha,
-                    OriginalSize = origHostCompressed.Length,
-                    LastPatchedSha256 = ComputeSha256Hex(patchedHostCompressed)
-                });
-            }
-
-            foreach ((BundleFileRecord fileRec, BundleRecord hostRec, int offset, int size) in pendingRedirects)
-            {
-                fileRec.Redirect(hostRec, offset, size);
-            }
-
-            replacedCount = pendingRedirects.Count;
-            index.Save(Oodle.Compressor.Mermaid, Oodle.CompressionLevel.Normal);
-            patchedIndexBytes = indexMs.ToArray();
-            patchedIndexContentSha256 = ComputeSha256Hex(patchedIndexBytes);
         }
+
+        if (validItems.Count == 0)
+        {
+            throw new InvalidOperationException("补丁 ZIP 中没有任何文件匹配当前 Bundles2\\_.index.bin 索引，已取消注入。");
+        }
+
+        verifySample = (validItems[0].Path, validItems[0].Data);
+
+        List<ManagedBundleRecord> candidateHosts = SelectCandidateHostBundlesForLoose(index, bundles2Dir);
+        if (candidateHosts.Count == 0)
+        {
+            throw new InvalidOperationException("未能在 Bundles2 目录中找到可用的官方宿主 Bundle 文件。");
+        }
+
+        List<(ManagedBundleRecord Host, List<(string Path, ManagedFileRecord Record, byte[] Data)> Items)> hostAssignments =
+            AssignItemsToHostBundles(validItems, candidateHosts);
+
+        Console.WriteLine(
+            $"[注入] 准备写入 {validItems.Count} 个汉化文件 (跳过非匹配条目 {skippedEntries} 个)，复用 {hostAssignments.Count} 个官方宿主 Bundle...");
+
+        List<(ManagedFileRecord FileRec, ManagedBundleRecord HostRec, int Offset, int Size)> pendingRedirects = [];
+        int hostIdx = 0;
+
+        foreach ((ManagedBundleRecord hostRec, var items) in hostAssignments)
+        {
+            string relPath = hostRec.Path.Replace('\\', '/').TrimStart('/');
+            string hostDiskPath = ResolveLooseBundleDiskPath(bundles2Dir, relPath);
+
+            byte[] origHostCompressed = File.ReadAllBytes(hostDiskPath);
+            string origHostSha = ComputeSha256Hex(origHostCompressed);
+            string hostBakFileName = $"host_{hostIdx++}.bundle.bin";
+            string hostBakPath = Path.Combine(backupDir, hostBakFileName);
+
+            HostBundleBackupEntry? existingHostBak = existingMeta?.HostBundleBackups.FirstOrDefault(h =>
+                string.Equals(h.RelativePath, relPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(h.OriginalSha256, origHostSha, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(Path.Combine(backupDir, h.BackupFileName)));
+
+            if (existingHostBak != null)
+            {
+                hostBakFileName = existingHostBak.BackupFileName;
+            }
+            else
+            {
+                File.WriteAllBytes(hostBakPath, origHostCompressed);
+                Console.WriteLine($"[备份] 已备份宿主 Bundle: Bundles2/{relPath} ({origHostCompressed.Length / 1024.0:F1} KB) -> {hostBakFileName}");
+            }
+
+            byte[] origUncompressed = BundleCodec.DecompressAll(origHostCompressed);
+            long totalNewSize = origUncompressed.Length + items.Sum(x => (long)x.Data.Length);
+            if (totalNewSize > int.MaxValue)
+            {
+                throw new InvalidOperationException($"宿主 Bundle 未压缩体积超出限制: {totalNewSize}");
+            }
+
+            using MemoryStream merged = new((int)totalNewSize);
+            merged.Write(origUncompressed, 0, origUncompressed.Length);
+
+            foreach ((_, ManagedFileRecord fileRec, byte[] data) in items)
+            {
+                int offset = (int)merged.Position;
+                merged.Write(data, 0, data.Length);
+                pendingRedirects.Add((fileRec, hostRec, offset, data.Length));
+            }
+
+            byte[] patchedHostCompressed = BundleCodec.Compress(merged.GetBuffer().AsSpan(0, (int)merged.Length));
+            hostRec.UncompressedSize = (int)merged.Length;
+            pendingHostWrites.Add((hostDiskPath, patchedHostCompressed));
+
+            usedHostBackups.Add(new HostBundleBackupEntry
+            {
+                RelativePath = relPath,
+                BackupFileName = hostBakFileName,
+                OriginalSha256 = origHostSha,
+                OriginalSize = origHostCompressed.Length,
+                LastPatchedSha256 = ComputeSha256Hex(patchedHostCompressed)
+            });
+        }
+
+        foreach ((ManagedFileRecord fileRec, ManagedBundleRecord hostRec, int offset, int size) in pendingRedirects)
+        {
+            fileRec.Redirect(hostRec, offset, size);
+        }
+
+        replacedCount = pendingRedirects.Count;
+        patchedIndexBytes = index.SerializeAndCompress();
+        patchedIndexContentSha256 = ComputeSha256Hex(patchedIndexBytes);
 
         foreach ((string diskPath, byte[] compressedBytes) in pendingHostWrites)
         {
@@ -751,6 +795,34 @@ public static class GgpkPatcher
         if (meta != null && !string.Equals(meta.OriginalIndexSha256, backupSha, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException("备份文件 original_index.bin 哈希校验失败，已中止还原以保护客户端！");
+        }
+
+        string currentIndexSha = ComputeSha256Hex(File.ReadAllBytes(indexFilePath));
+        if (meta != null)
+        {
+            bool matchesLastPatched = !string.IsNullOrEmpty(meta.LastPatchedIndexSha256)
+                && string.Equals(currentIndexSha, meta.LastPatchedIndexSha256, StringComparison.OrdinalIgnoreCase);
+            bool matchesOriginal = string.Equals(currentIndexSha, meta.OriginalIndexSha256, StringComparison.OrdinalIgnoreCase);
+
+            if (!matchesLastPatched && !matchesOriginal)
+            {
+                if (meta.HostBundleBackups.Count > 0)
+                {
+                    RestoreStaleLooseHostBundlesIfNeeded(bundles2Dir, backupDir, meta);
+                    File.WriteAllText(backupMetaPath, JsonSerializer.Serialize(meta, PrettyJson), Encoding.UTF8);
+                }
+
+                throw new InvalidOperationException(
+                    "检测到当前 Bundles2\\_.index.bin 与上次汉化记录不一致（游戏可能已官方更新或被其他工具修改）。" +
+                    "为避免旧版备份覆盖新版客户端导致报错（如 Data file too small），已中止还原。\n" +
+                    "请删除游戏目录下的 Poe2CnPatcher.bak 文件夹，并在 Steam / Epic 客户端中执行「验证游戏文件完整性」恢复纯净原版。");
+            }
+
+            if (matchesOriginal && string.IsNullOrEmpty(meta.LastPatchedIndexSha256))
+            {
+                Console.WriteLine("[完成] 当前 Steam / Epic 散包已是官方原版，无需重复还原。");
+                return;
+            }
         }
 
         Console.WriteLine("[还原] 正在恢复 Steam / Epic 散包原版 _.index.bin 与宿主 Bundle ...");
@@ -855,24 +927,24 @@ public static class GgpkPatcher
         using ClientIndexSession verifySession = target.OpenReadOnly();
         verifySession.Index.ParsePaths();
 
-        if (!verifySession.Index.TryGetFile(sampleInternalPath, out BundleFileRecord? sampleRec) || sampleRec == null)
+        if (!verifySession.Index.TryGetFile(sampleInternalPath, out ManagedFileRecord? sampleRec) || sampleRec == null)
         {
             throw new InvalidDataException($"自检失败：新索引中未找到抽样文件 {sampleInternalPath}。");
         }
 
-        byte[] readBack = sampleRec.Read().ToArray();
+        byte[] readBack = sampleRec.Read();
         if (!readBack.AsSpan().SequenceEqual(sampleExpectedBytes))
         {
             throw new InvalidDataException($"自检失败：抽样文件 {sampleInternalPath} 解压回读内容与补丁 ZIP 不一致。");
         }
     }
 
-    private static List<BundleRecord> SelectCandidateHostBundlesForLoose(LibBundle3.Index index, string bundles2Dir)
+    private static List<ManagedBundleRecord> SelectCandidateHostBundlesForLoose(ManagedBundleIndex index, string bundles2Dir)
     {
-        List<BundleRecord> preferredSubDir = [];
-        List<BundleRecord> fallbackAny = [];
+        List<ManagedBundleRecord> preferredSubDir = [];
+        List<ManagedBundleRecord> fallbackAny = [];
 
-        foreach (BundleRecord br in index.Bundles.ToArray())
+        foreach (ManagedBundleRecord br in index.Bundles)
         {
             string cleanPath = br.Path.Replace('\\', '/').TrimStart('/');
             if (string.IsNullOrWhiteSpace(cleanPath)) continue;
@@ -901,7 +973,7 @@ public static class GgpkPatcher
             }
         }
 
-        List<BundleRecord> pool = preferredSubDir.Count > 0 ? preferredSubDir : fallbackAny;
+        List<ManagedBundleRecord> pool = preferredSubDir.Count > 0 ? preferredSubDir : fallbackAny;
         return pool
             .OrderByDescending(b => string.Equals(b.Path.Replace('\\', '/').TrimStart('/'), PreferredHostBundlePath, StringComparison.OrdinalIgnoreCase) ? 1 : 0)
             .ThenByDescending(b => b.Path.Replace('\\', '/').TrimStart('/').StartsWith("Folders/", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
@@ -1027,8 +1099,7 @@ public static class GgpkPatcher
         byte[] sampleExpectedBytes)
     {
         using FileStream fs = new(ggpkPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using BundledGGPK verifyGgpk = new(fs, leaveOpen: false, parsePathsInIndex: false);
-        verifyGgpk.Index.ParsePaths();
+        using LibGGPK3.GGPK verifyGgpk = new(fs, leaveOpen: false);
 
         DirectoryRecord b2 = GetBundles2Directory(verifyGgpk);
         if (b2.Count != expectedBundles2Count)
@@ -1062,18 +1133,22 @@ public static class GgpkPatcher
             throw new InvalidDataException($"自检失败：_.index.bin 头部校验哈希偏离原版 (期望 {expectedIndexRecordHash}，实际 {actualIdxRecordHash})。");
         }
 
-        string actualIdxContentSha = ComputeSha256Hex(idxFile.Read());
+        byte[] idxRawBytes = idxFile.Read();
+        string actualIdxContentSha = ComputeSha256Hex(idxRawBytes);
         if (!string.Equals(actualIdxContentSha, expectedIndexContentSha256, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException("自检失败：_.index.bin 实际内容未匹配刚写入的新索引。");
         }
 
-        if (!verifyGgpk.Index.TryGetFile(sampleInternalPath, out BundleFileRecord? sampleRec) || sampleRec == null)
+        ManagedBundleIndex verifyIndex = ManagedBundleIndex.Load(idxRawBytes, new GgpkBundleProvider(b2));
+        verifyIndex.ParsePaths();
+
+        if (!verifyIndex.TryGetFile(sampleInternalPath, out ManagedFileRecord? sampleRec) || sampleRec == null)
         {
             throw new InvalidDataException($"自检失败：新索引中未找到抽样文件 {sampleInternalPath}。");
         }
 
-        byte[] readBack = sampleRec.Read().ToArray();
+        byte[] readBack = sampleRec.Read();
         if (!readBack.AsSpan().SequenceEqual(sampleExpectedBytes))
         {
             throw new InvalidDataException($"自检失败：抽样文件 {sampleInternalPath} 解压回读内容与补丁 ZIP 不一致。");
@@ -1096,10 +1171,10 @@ public static class GgpkPatcher
         return result;
     }
 
-    private static List<BundleRecord> SelectCandidateHostBundles(BundledGGPK ggpk, DirectoryRecord bundles2Dir)
+    private static List<ManagedBundleRecord> SelectCandidateHostBundles(ManagedBundleIndex index, DirectoryRecord bundles2Dir)
     {
-        List<BundleRecord> candidates = [];
-        foreach (BundleRecord br in ggpk.Index.Bundles.ToArray())
+        List<ManagedBundleRecord> candidates = [];
+        foreach (ManagedBundleRecord br in index.Bundles)
         {
             string cleanPath = br.Path.Replace('\\', '/').TrimStart('/');
             if (!cleanPath.Contains('/')) continue;
@@ -1119,16 +1194,16 @@ public static class GgpkPatcher
             .ToList();
     }
 
-    private static List<(BundleRecord Host, List<(string Path, BundleFileRecord Record, byte[] Data)> Items)> AssignItemsToHostBundles(
-        List<(string Path, BundleFileRecord Record, byte[] Data)> validItems,
-        List<BundleRecord> candidateHosts)
+    private static List<(ManagedBundleRecord Host, List<(string Path, ManagedFileRecord Record, byte[] Data)> Items)> AssignItemsToHostBundles(
+        List<(string Path, ManagedFileRecord Record, byte[] Data)> validItems,
+        List<ManagedBundleRecord> candidateHosts)
     {
-        List<(BundleRecord Host, List<(string Path, BundleFileRecord Record, byte[] Data)> Items)> assignments = [];
+        List<(ManagedBundleRecord Host, List<(string Path, ManagedFileRecord Record, byte[] Data)> Items)> assignments = [];
         int hostCursor = 0;
 
-        BundleRecord currentHost = candidateHosts[hostCursor++];
+        ManagedBundleRecord currentHost = candidateHosts[hostCursor++];
         long currentSize = currentHost.UncompressedSize;
-        List<(string Path, BundleFileRecord Record, byte[] Data)> currentBucket = [];
+        List<(string Path, ManagedFileRecord Record, byte[] Data)> currentBucket = [];
 
         foreach (var item in validItems)
         {

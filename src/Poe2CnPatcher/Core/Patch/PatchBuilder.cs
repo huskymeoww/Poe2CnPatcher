@@ -3,7 +3,7 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
-using LibBundle3.Records;
+using Poe2CnPatcher.Core.Bundles;
 using Poe2CnPatcher.Core.Csd;
 using Poe2CnPatcher.Core.Dat;
 using Poe2CnPatcher.Core.Source;
@@ -56,6 +56,14 @@ public static class PatchBuilder
 {
     private const string DefaultSchemaUrl = "https://github.com/poe-tool-dev/dat-schema/releases/download/latest/schema.min.json";
 
+    internal static readonly (string Label, string Url, int TimeoutSeconds)[] SchemaDownloadSources =
+    [
+        ("官方源", DefaultSchemaUrl, 10),
+        ("镜像源 gh-proxy.com", "https://gh-proxy.com/" + DefaultSchemaUrl, 10),
+        ("镜像源 ghfast.top", "https://ghfast.top/" + DefaultSchemaUrl, 10),
+        ("镜像源 hk.gh-proxy.com", "https://hk.gh-proxy.com/" + DefaultSchemaUrl, 10)
+    ];
+
     private static readonly JsonSerializerOptions PrettyJson = new()
     {
         WriteIndented = true,
@@ -91,9 +99,9 @@ public static class PatchBuilder
             int failedPaths = session.Index.ParsePaths();
             Console.WriteLine($"[提取] 索引解析完成 ({session.Description}): 共 {session.Index.Files.Count:N0} 个文件 (未解析路径 {failedPaths})");
 
-            List<FileRecord> toExtract = [];
+            List<ManagedFileRecord> toExtract = [];
 
-            foreach (FileRecord rec in session.Index.Files.Values)
+            foreach (ManagedFileRecord rec in session.Index.Files.Values)
             {
                 if (rec.Path == null) continue;
                 string p = rec.Path.ToLowerInvariant();
@@ -108,7 +116,7 @@ public static class PatchBuilder
                 {
                     toExtract.Add(rec);
                     string fileName = Path.GetFileName(p);
-                    if (session.Index.TryGetFile($"data/balance/{fileName}", out FileRecord? enRec) && enRec != null)
+                    if (session.Index.TryGetFile($"data/balance/{fileName}", out ManagedFileRecord? enRec) && enRec != null)
                     {
                         toExtract.Add(enRec);
                     }
@@ -124,31 +132,30 @@ public static class PatchBuilder
                 }
             }
 
-            LibBundle3.Index.Extract(toExtract, (rec, mem) =>
+            session.Index.Extract(toExtract, (rec, data) =>
             {
-                if (mem == null || rec.Path == null) return false;
+                if (rec.Path == null) return;
                 string p = rec.Path.ToLowerInvariant();
                 if (p.StartsWith("data/balance/traditional chinese/", StringComparison.Ordinal))
                 {
-                    intlTcTables[Path.GetFileNameWithoutExtension(p)] = mem.Value.ToArray();
+                    intlTcTables[Path.GetFileNameWithoutExtension(p)] = data;
                 }
                 else if (p.StartsWith("data/balance/", StringComparison.Ordinal))
                 {
-                    intlEnTables[Path.GetFileNameWithoutExtension(p)] = mem.Value.ToArray();
+                    intlEnTables[Path.GetFileNameWithoutExtension(p)] = data;
                 }
                 else if (p.StartsWith("data/statdescriptions/", StringComparison.Ordinal))
                 {
-                    intlCsdFiles[p] = mem.Value.ToArray();
+                    intlCsdFiles[p] = data;
                 }
                 else if (p == "metadata/ui/uisettings.traditional chinese.xml")
                 {
-                    intlTcUiXml = mem.Value.ToArray();
+                    intlTcUiXml = data;
                 }
                 else if (p == "metadata/ui/uisettings.tencent.xml")
                 {
-                    intlTencentUiXml = mem.Value.ToArray();
+                    intlTencentUiXml = data;
                 }
-                return false;
             });
         }
 
@@ -314,39 +321,59 @@ public static class PatchBuilder
         using HttpClient http = httpHandler != null
             ? new HttpClient(httpHandler, disposeHandler: false)
             : new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("Poe2CnPatcher/1.4");
+        http.Timeout = Timeout.InfiniteTimeSpan;
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Poe2CnPatcher/1.5");
+
+        int preferredIndex = -1;
 
         if (localExists)
         {
-            try
+            bool headSucceeded = false;
+            string lastHeadError = string.Empty;
+
+            for (int i = 0; i < SchemaDownloadSources.Length; i++)
             {
-                using CancellationTokenSource headCts = new(TimeSpan.FromSeconds(6));
-                using HttpRequestMessage headReq = new(HttpMethod.Head, DefaultSchemaUrl);
-                using HttpResponseMessage headResp = await http.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, headCts.Token);
-                if (!headResp.IsSuccessStatusCode)
+                var source = SchemaDownloadSources[i];
+                int headTimeoutSec = i == 0 ? 10 : 8;
+                try
                 {
-                    Console.WriteLine($"[Schema] 检查更新跳过 (HTTP {(int)headResp.StatusCode})，继续使用本地 schema.min.json");
-                    return;
+                    using CancellationTokenSource headCts = new(TimeSpan.FromSeconds(headTimeoutSec));
+                    using HttpRequestMessage headReq = new(HttpMethod.Head, source.Url);
+                    using HttpResponseMessage headResp = await http.SendAsync(headReq, HttpCompletionOption.ResponseHeadersRead, headCts.Token);
+                    if (!headResp.IsSuccessStatusCode)
+                    {
+                        lastHeadError = $"{source.Label} HTTP {(int)headResp.StatusCode}";
+                        continue;
+                    }
+
+                    headSucceeded = true;
+                    preferredIndex = i;
+
+                    long? remoteLen = headResp.Content.Headers.ContentLength;
+                    DateTimeOffset? remoteLastMod = headResp.Content.Headers.LastModified;
+                    FileInfo localInfo = new(resolvedPath);
+
+                    bool sizeMatches = remoteLen.HasValue && localInfo.Length == remoteLen.Value;
+                    bool dateUpToDate = remoteLastMod.HasValue && localInfo.LastWriteTimeUtc >= remoteLastMod.Value.UtcDateTime.AddSeconds(-2);
+
+                    if (sizeMatches && (!remoteLastMod.HasValue || dateUpToDate))
+                    {
+                        Console.WriteLine("[Schema] 本地 schema.min.json 已是最新版本。");
+                        return;
+                    }
+
+                    Console.WriteLine("[Schema] 检测到 poe-tool-dev/dat-schema 有新版表定义，正在自动更新...");
+                    break;
                 }
-
-                long? remoteLen = headResp.Content.Headers.ContentLength;
-                DateTimeOffset? remoteLastMod = headResp.Content.Headers.LastModified;
-                FileInfo localInfo = new(resolvedPath);
-
-                bool sizeMatches = remoteLen.HasValue && localInfo.Length == remoteLen.Value;
-                bool dateUpToDate = remoteLastMod.HasValue && localInfo.LastWriteTimeUtc >= remoteLastMod.Value.UtcDateTime.AddSeconds(-2);
-
-                if (sizeMatches && (!remoteLastMod.HasValue || dateUpToDate))
+                catch (Exception ex)
                 {
-                    Console.WriteLine("[Schema] 本地 schema.min.json 已是最新版本。");
-                    return;
+                    lastHeadError = $"{source.Label}: {ex.Message}";
                 }
-
-                Console.WriteLine("[Schema] 检测到 poe-tool-dev/dat-schema 有新版表定义，正在自动更新...");
             }
-            catch (Exception ex)
+
+            if (!headSucceeded)
             {
-                Console.WriteLine($"[Schema] 检查更新跳过 ({ex.Message})，继续使用本地 schema.min.json");
+                Console.WriteLine($"[Schema] 检查更新跳过 ({lastHeadError})，继续使用本地 schema.min.json");
                 return;
             }
         }
@@ -355,55 +382,82 @@ public static class PatchBuilder
             Console.WriteLine("[Schema] 本地未找到 schema.min.json，正在从 poe-tool-dev/dat-schema 自动拉取...");
         }
 
-        try
+        List<int> order = new(SchemaDownloadSources.Length);
+        if (preferredIndex >= 0)
         {
-            using CancellationTokenSource getCts = new(TimeSpan.FromSeconds(localExists ? 15 : 30));
-            using HttpResponseMessage resp = await http.GetAsync(DefaultSchemaUrl, HttpCompletionOption.ResponseContentRead, getCts.Token);
-            resp.EnsureSuccessStatusCode();
-            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(getCts.Token);
-            DateTimeOffset? remoteLastMod = resp.Content.Headers.LastModified;
-
-            string jsonText = Encoding.UTF8.GetString(bytes);
-            DatSchemaRegistry validated = DatSchemaRegistry.LoadFromJson(jsonText);
-            if (validated.Count == 0)
+            order.Add(preferredIndex);
+        }
+        for (int i = 0; i < SchemaDownloadSources.Length; i++)
+        {
+            if (i != preferredIndex)
             {
-                throw new InvalidDataException("下载的 schema.min.json 不包含任何有效 PoE2 表定义。");
+                order.Add(i);
+            }
+        }
+
+        string lastError = string.Empty;
+        for (int attempt = 0; attempt < order.Count; attempt++)
+        {
+            int idx = order[attempt];
+            var source = SchemaDownloadSources[idx];
+            if (attempt > 0)
+            {
+                Console.WriteLine($"[Schema] 正在尝试{source.Label}拉取 schema.min.json...");
             }
 
-            string? dir = Path.GetDirectoryName(Path.GetFullPath(resolvedPath));
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-            string tmpPath = resolvedPath + ".tmp";
             try
             {
-                await File.WriteAllBytesAsync(tmpPath, bytes);
-                if (remoteLastMod.HasValue)
+                using CancellationTokenSource getCts = new(TimeSpan.FromSeconds(source.TimeoutSeconds));
+                using HttpResponseMessage resp = await http.GetAsync(source.Url, HttpCompletionOption.ResponseContentRead, getCts.Token);
+                resp.EnsureSuccessStatusCode();
+                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(getCts.Token);
+                DateTimeOffset? remoteLastMod = resp.Content.Headers.LastModified;
+
+                string jsonText = Encoding.UTF8.GetString(bytes);
+                DatSchemaRegistry validated = DatSchemaRegistry.LoadFromJson(jsonText);
+                if (validated.Count == 0)
                 {
-                    File.SetLastWriteTimeUtc(tmpPath, remoteLastMod.Value.UtcDateTime);
+                    throw new InvalidDataException("下载的 schema.min.json 不包含任何有效 PoE2 表定义。");
                 }
-                File.Move(tmpPath, resolvedPath, overwrite: true);
-            }
-            catch
-            {
+
+                string? dir = Path.GetDirectoryName(Path.GetFullPath(resolvedPath));
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+                string tmpPath = resolvedPath + ".tmp";
                 try
                 {
-                    if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                    await File.WriteAllBytesAsync(tmpPath, bytes);
+                    if (remoteLastMod.HasValue)
+                    {
+                        File.SetLastWriteTimeUtc(tmpPath, remoteLastMod.Value.UtcDateTime);
+                    }
+                    File.Move(tmpPath, resolvedPath, overwrite: true);
                 }
                 catch
                 {
+                    try
+                    {
+                        if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                    }
+                    catch
+                    {
+                    }
+                    throw;
                 }
-                throw;
-            }
 
-            Console.WriteLine(localExists
-                ? $"[Schema] 已更新至最新版 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}"
-                : $"[Schema] 下载成功 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}");
+                Console.WriteLine(localExists
+                    ? $"[Schema] 已通过{source.Label}更新至最新版 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}"
+                    : $"[Schema] 已通过{source.Label}下载成功 ({bytes.Length:N0} bytes, {validated.Count} 张表) -> {resolvedPath}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                lastError = $"{source.Label}: {ex.Message}";
+            }
         }
-        catch (Exception ex)
-        {
-            Console.WriteLine(localExists
-                ? $"[Schema] 自动更新失败 ({ex.Message})，继续使用本地 schema.min.json"
-                : $"[警告] 自动下载 schema.min.json 失败 ({ex.Message})，将回退使用纯双语差分自动列发现器。");
-        }
+
+        Console.WriteLine(localExists
+            ? $"[Schema] 自动更新失败 ({lastError})，继续使用本地 schema.min.json"
+            : $"[警告] 自动下载 schema.min.json 失败 ({lastError})，将回退使用纯双语差分自动列发现器。");
     }
 }

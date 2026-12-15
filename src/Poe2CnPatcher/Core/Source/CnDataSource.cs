@@ -1,7 +1,8 @@
 using System.IO.Compression;
-using LibBundle3;
-using LibBundle3.Records;
-using LibBundledGGPK3;
+using LibGGPK3;
+using LibGGPK3.Records;
+using Poe2CnPatcher.Core.Bundles;
+using GgpkFileRecord = LibGGPK3.Records.FileRecord;
 
 namespace Poe2CnPatcher.Core.Source;
 
@@ -187,9 +188,18 @@ public sealed class CnDataSource
     {
         CnDataSource src = new($"国服 GGPK ({ggpkPath})");
         using FileStream fs = new(ggpkPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using BundledGGPK ggpk = new(fs, leaveOpen: false, parsePathsInIndex: false);
-        ggpk.Index.ParsePaths();
-        LoadFromBundleIndex(ggpk.Index, src);
+        using GGPK ggpk = new(fs, leaveOpen: false);
+        if (!ggpk.Root.TryFindNode("Bundles2", out TreeNode? b2Node) || b2Node is not DirectoryRecord b2Dir)
+        {
+            throw new InvalidDataException($"国服 GGPK 中未找到 Bundles2 目录: {ggpkPath}");
+        }
+        if (!b2Dir.TryFindNode("_.index.bin", out TreeNode? idxNode) || idxNode is not GgpkFileRecord idxFile)
+        {
+            throw new InvalidDataException($"国服 GGPK 中未找到 Bundles2/_.index.bin: {ggpkPath}");
+        }
+        ManagedBundleIndex index = ManagedBundleIndex.Load(idxFile.Read(), new GgpkBundleProvider(b2Dir));
+        index.ParsePaths();
+        LoadFromBundleIndex(index, src);
         return src;
     }
 
@@ -197,19 +207,18 @@ public sealed class CnDataSource
     {
         CnDataSource src = new($"国服 Bundles2 ({bundlesDir})");
         string indexPath = Path.Combine(bundlesDir, "_.index.bin");
-        using FileStream fs = new(indexPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        DriveBundleFactory factory = new(bundlesDir);
-        using LibBundle3.Index index = new(fs, leaveOpen: false, parsePaths: false, factory);
+        byte[] idxBytes = File.ReadAllBytes(indexPath);
+        ManagedBundleIndex index = ManagedBundleIndex.Load(idxBytes, new DirectoryBundleProvider(bundlesDir));
         index.ParsePaths();
         LoadFromBundleIndex(index, src);
         return src;
     }
 
-    private static void LoadFromBundleIndex(LibBundle3.Index index, CnDataSource src)
+    private static void LoadFromBundleIndex(ManagedBundleIndex index, CnDataSource src)
     {
-        List<FileRecord> targets = [];
+        List<ManagedFileRecord> targets = [];
 
-        List<FileRecord> scDirFiles = index.Files.Values
+        List<ManagedFileRecord> scDirFiles = index.Files.Values
             .Where(f => f.Path != null
                      && f.Path.StartsWith("data/balance/simplified chinese/", StringComparison.OrdinalIgnoreCase)
                      && f.Path.EndsWith(".datc64", StringComparison.OrdinalIgnoreCase))
@@ -233,28 +242,27 @@ public sealed class CnDataSource
             && f.Path.StartsWith("data/statdescriptions/", StringComparison.OrdinalIgnoreCase)
             && f.Path.EndsWith(".csd", StringComparison.OrdinalIgnoreCase)));
 
-        if (index.TryGetFile("metadata/ui/uisettings.tencent.xml", out FileRecord? uiRec) && uiRec != null)
+        if (index.TryGetFile("metadata/ui/uisettings.tencent.xml", out ManagedFileRecord? uiRec) && uiRec != null)
         {
             targets.Add(uiRec);
         }
 
-        LibBundle3.Index.Extract(targets, (rec, mem) =>
+        index.Extract(targets, (rec, data) =>
         {
-            if (mem == null || rec.Path == null) return false;
+            if (rec.Path == null) return;
             string p = rec.Path.ToLowerInvariant();
             if (p.EndsWith(".datc64", StringComparison.Ordinal))
             {
-                src.DatTables[Path.GetFileNameWithoutExtension(p)] = mem.Value.ToArray();
+                src.DatTables[Path.GetFileNameWithoutExtension(p)] = data;
             }
             else if (p.EndsWith(".csd", StringComparison.Ordinal))
             {
-                src.CsdFiles[p] = mem.Value.ToArray();
+                src.CsdFiles[p] = data;
             }
             else if (p == "metadata/ui/uisettings.tencent.xml")
             {
-                src.UiSettingsTencentXml = mem.Value.ToArray();
+                src.UiSettingsTencentXml = data;
             }
-            return false;
         });
     }
 

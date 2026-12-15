@@ -172,6 +172,10 @@ public static class ColumnDiscovery
             PairColumnStats stats = InspectPairColumn(englishDat, targetDat, off, isArray: false, sameLayout, strictHeuristic: true, hasSchemaHint: hint != null);
             if (stats.Valid && (stats.NonEmptyCount > 0 || stats.DiffCount > 0))
             {
+                if (hint == null && IsLikelyArrayPointerTailPair(englishDat, targetDat, off, sameLayout))
+                {
+                    continue;
+                }
                 candidates.Add((off, false, stats, hint));
             }
         }
@@ -193,6 +197,8 @@ public static class ColumnDiscovery
                 && c.Offset < lastAnchor
                 && !schemaHints.ContainsKey((c.Offset, c.IsArray)));
         }
+
+        RemoveBorrowedEmptyArrayCursors(targetDat, englishDat, sameLayout, candidates);
 
         List<(int Offset, bool IsArray, PairColumnStats Stats, ResolvedColumn? Hint)> selected = ResolveOverlaps(candidates);
 
@@ -269,9 +275,15 @@ public static class ColumnDiscovery
             var stats = InspectSingleTableColumn(dat, off, isArray: false, strictHeuristic: true, hasSchemaHint: hint != null);
             if (stats.Valid && stats.NonEmptyCount > 0)
             {
+                if (hint == null && IsLikelyArrayPointerTailSingle(dat, off))
+                {
+                    continue;
+                }
                 candidates.Add((off, false, stats, hint));
             }
         }
+
+        RemoveBorrowedEmptyArrayCursorsSingle(dat, candidates);
 
         List<(int Offset, bool IsArray, SingleColumnStats Stats, ResolvedColumn? Hint)> chosen = [];
         bool[] used = new bool[dat.RowWidth];
@@ -314,6 +326,471 @@ public static class ColumnDiscovery
         }
 
         return result;
+    }
+
+    private static bool IsLikelyArrayPointerTailPair(DatFile enDat, DatFile tcDat, int offset, bool sameLayout)
+    {
+        if (offset < 8 || tcDat.RowCount < 2)
+        {
+            return false;
+        }
+
+        int rows = tcDat.RowCount;
+        int prevZeroCount = 0;
+        int prevPositiveCount = 0;
+        int positiveDiffWithCjk = 0;
+        int positiveNormalText = 0;
+        int positiveRawEq = 0;
+        int zeroDiffWithCjk = 0;
+
+        for (int r = 0; r < rows; r++)
+        {
+            ulong prevTc = tcDat.ReadUInt64At(r, offset - 8);
+            if (prevTc > 2048)
+            {
+                return false;
+            }
+            if (sameLayout && enDat.ReadUInt64At(r, offset - 8) != prevTc)
+            {
+                return false;
+            }
+
+            if (prevTc == 0)
+            {
+                prevZeroCount++;
+                if (tcDat.TryReadStringSafe(r, offset, out string tcVal) && ContainsCommonCjk(tcVal))
+                {
+                    if (!sameLayout || !enDat.TryReadStringSafe(r, offset, out string enVal) || !string.Equals(enVal, tcVal, StringComparison.Ordinal))
+                    {
+                        zeroDiffWithCjk++;
+                    }
+                }
+            }
+            else
+            {
+                prevPositiveCount++;
+                tcDat.TryReadStringSafe(r, offset, out string tcVal);
+                string enVal = string.Empty;
+                if (sameLayout)
+                {
+                    enDat.TryReadStringSafe(r, offset, out enVal);
+                    if (string.Equals(enVal, tcVal, StringComparison.Ordinal))
+                    {
+                        positiveRawEq++;
+                    }
+                }
+
+                bool hasCjk = ContainsCommonCjk(tcVal);
+                if (hasCjk && (!sameLayout || !string.Equals(enVal, tcVal, StringComparison.Ordinal)))
+                {
+                    positiveDiffWithCjk++;
+                }
+
+                if (tcVal.Length >= 2 && !IsRareCjkGarbage(tcVal) && (hasCjk || IsMostlyPrintableAscii(tcVal)))
+                {
+                    positiveNormalText++;
+                }
+            }
+        }
+
+        if (prevPositiveCount == 0)
+        {
+            return false;
+        }
+
+        if (prevZeroCount > 0 && zeroDiffWithCjk > 0 && positiveDiffWithCjk == 0)
+        {
+            return true;
+        }
+
+        if (sameLayout && prevZeroCount > 0 && positiveRawEq == prevPositiveCount && positiveNormalText * 2 < prevPositiveCount)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsLikelyArrayPointerTailSingle(DatFile dat, int offset)
+    {
+        if (offset < 8 || dat.RowCount < 2)
+        {
+            return false;
+        }
+
+        int rows = dat.RowCount;
+        int prevZeroCount = 0;
+        int prevPositiveCount = 0;
+        int zeroHasCjk = 0;
+        int positiveHasCjk = 0;
+        int positiveGarbage = 0;
+
+        for (int r = 0; r < rows; r++)
+        {
+            ulong prev = dat.ReadUInt64At(r, offset - 8);
+            if (prev > 2048)
+            {
+                return false;
+            }
+
+            dat.TryReadStringSafe(r, offset, out string val);
+            if (prev == 0)
+            {
+                prevZeroCount++;
+                if (ContainsCommonCjk(val)) zeroHasCjk++;
+            }
+            else
+            {
+                prevPositiveCount++;
+                if (ContainsCommonCjk(val)) positiveHasCjk++;
+                if (val.Length <= 2 && !IsMostlyPrintableAscii(val)) positiveGarbage++;
+            }
+        }
+
+        if (prevPositiveCount > 0 && prevZeroCount > 0 && zeroHasCjk > 0 && positiveHasCjk == 0)
+        {
+            return true;
+        }
+
+        if (prevPositiveCount > 0 && prevZeroCount > 0 && positiveGarbage * 2 >= prevPositiveCount && positiveHasCjk == 0)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static void RemoveBorrowedEmptyArrayCursors(
+        DatFile tcDat,
+        DatFile enDat,
+        bool sameLayout,
+        List<(int Offset, bool IsArray, PairColumnStats Stats, ResolvedColumn? Hint)> candidates)
+    {
+        HashSet<int> validArrayOffsets = candidates
+            .Where(c => c.IsArray && c.Stats.NonEmptyCount > 0)
+            .Select(c => c.Offset)
+            .ToHashSet();
+
+        candidates.RemoveAll(c =>
+            !c.IsArray
+            && c.Hint == null
+            && c.Offset >= 8
+            && validArrayOffsets.Contains(c.Offset - 8));
+
+        if (tcDat.RowCount < 2)
+        {
+            return;
+        }
+
+        List<int> scalarOffsets = candidates
+            .Where(c => !c.IsArray)
+            .Select(c => c.Offset)
+            .Distinct()
+            .OrderBy(x => x)
+            .ToList();
+
+        if (scalarOffsets.Count < 2)
+        {
+            return;
+        }
+
+        HashSet<int> toRemove = [];
+        int rows = tcDat.RowCount;
+
+        foreach (var cand in candidates)
+        {
+            if (cand.IsArray || cand.Hint != null || cand.Offset < 8)
+            {
+                continue;
+            }
+
+            int off = cand.Offset;
+            bool allPrevSmall = true;
+            int prevZeroRows = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                ulong prev = tcDat.ReadUInt64At(r, off - 8);
+                if (prev > 2048 || (sameLayout && enDat.ReadUInt64At(r, off - 8) != prev))
+                {
+                    allPrevSmall = false;
+                    break;
+                }
+                if (prev == 0) prevZeroRows++;
+            }
+
+            if (!allPrevSmall || prevZeroRows == 0 || prevZeroRows * 10 < rows * 5)
+            {
+                continue;
+            }
+
+            List<int> laterOffsets = scalarOffsets.Where(o => o > off).ToList();
+            List<int> otherOffsets = scalarOffsets.Where(o => o != off).ToList();
+
+            int nonEmptyZeroRows = 0;
+            int cjkZeroRows = 0;
+            int sameRowLaterMatches = 0;
+            int sameRowLaterCjkMatches = 0;
+            int nextRowAnyMatches = 0;
+            int nextRowChecked = 0;
+            HashSet<ulong> zeroNonEmptyPtrs = [];
+
+            for (int r = 0; r < rows; r++)
+            {
+                if (tcDat.ReadUInt64At(r, off - 8) != 0)
+                {
+                    continue;
+                }
+
+                ulong aPtr = tcDat.ReadUInt64At(r, off);
+                if (!tcDat.TryReadUtf16StringAtVarOffset(aPtr, out string aStr) || aStr.Length == 0)
+                {
+                    continue;
+                }
+
+                nonEmptyZeroRows++;
+                zeroNonEmptyPtrs.Add(aPtr);
+                bool hasCjk = ContainsCommonCjk(aStr);
+                if (hasCjk)
+                {
+                    cjkZeroRows++;
+                }
+
+                bool matchedLater = false;
+                foreach (int laterOff in laterOffsets)
+                {
+                    if (tcDat.ReadUInt64At(r, laterOff) == aPtr)
+                    {
+                        matchedLater = true;
+                        break;
+                    }
+                }
+                if (matchedLater)
+                {
+                    sameRowLaterMatches++;
+                    if (hasCjk)
+                    {
+                        sameRowLaterCjkMatches++;
+                    }
+                }
+
+                if (r + 1 < rows)
+                {
+                    nextRowChecked++;
+                    foreach (int otherOff in otherOffsets)
+                    {
+                        if (tcDat.ReadUInt64At(r + 1, otherOff) == aPtr)
+                        {
+                            nextRowAnyMatches++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (nonEmptyZeroRows == 0)
+            {
+                continue;
+            }
+
+            bool isBorrowed = (sameRowLaterMatches * 100 >= nonEmptyZeroRows * 85)
+                || (cjkZeroRows > 0 && sameRowLaterCjkMatches * 100 >= cjkZeroRows * 85)
+                || (nextRowChecked > 0 && nextRowAnyMatches * 100 >= nextRowChecked * 85);
+
+            if (!isBorrowed && zeroNonEmptyPtrs.Count == 1)
+            {
+                ulong singlePtr = zeroNonEmptyPtrs.First();
+                foreach (int otherOff in otherOffsets)
+                {
+                    HashSet<ulong> otherPtrs = [];
+                    for (int r = 0; r < rows; r++)
+                    {
+                        otherPtrs.Add(tcDat.ReadUInt64At(r, otherOff));
+                    }
+                    if (otherPtrs.Count > 1 && otherPtrs.Contains(singlePtr))
+                    {
+                        isBorrowed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (isBorrowed)
+            {
+                toRemove.Add(off);
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            candidates.RemoveAll(c => !c.IsArray && toRemove.Contains(c.Offset));
+        }
+    }
+
+    private static void RemoveBorrowedEmptyArrayCursorsSingle(
+        DatFile dat,
+        List<(int Offset, bool IsArray, SingleColumnStats Stats, ResolvedColumn? Hint)> candidates)
+    {
+        HashSet<int> validArrayOffsets = candidates
+            .Where(c => c.IsArray && c.Stats.NonEmptyCount > 0)
+            .Select(c => c.Offset)
+            .ToHashSet();
+
+        candidates.RemoveAll(c =>
+            !c.IsArray
+            && c.Hint == null
+            && c.Offset >= 8
+            && validArrayOffsets.Contains(c.Offset - 8));
+
+        if (dat.RowCount < 2)
+        {
+            return;
+        }
+
+        List<int> scalarOffsets = candidates
+            .Where(c => !c.IsArray)
+            .Select(c => c.Offset)
+            .Distinct()
+            .OrderBy(x => x)
+            .ToList();
+
+        if (scalarOffsets.Count < 2)
+        {
+            return;
+        }
+
+        HashSet<int> toRemove = [];
+        int rows = dat.RowCount;
+
+        foreach (var cand in candidates)
+        {
+            if (cand.IsArray || cand.Hint != null || cand.Offset < 8)
+            {
+                continue;
+            }
+
+            int off = cand.Offset;
+            bool allPrevSmall = true;
+            int prevZeroRows = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                ulong prev = dat.ReadUInt64At(r, off - 8);
+                if (prev > 2048)
+                {
+                    allPrevSmall = false;
+                    break;
+                }
+                if (prev == 0) prevZeroRows++;
+            }
+
+            if (!allPrevSmall || prevZeroRows == 0 || prevZeroRows * 10 < rows * 5)
+            {
+                continue;
+            }
+
+            List<int> laterOffsets = scalarOffsets.Where(o => o > off).ToList();
+            List<int> otherOffsets = scalarOffsets.Where(o => o != off).ToList();
+
+            int nonEmptyZeroRows = 0;
+            int cjkZeroRows = 0;
+            int sameRowLaterMatches = 0;
+            int sameRowLaterCjkMatches = 0;
+            int nextRowAnyMatches = 0;
+            int nextRowChecked = 0;
+            HashSet<ulong> zeroNonEmptyPtrs = [];
+
+            for (int r = 0; r < rows; r++)
+            {
+                if (dat.ReadUInt64At(r, off - 8) != 0) continue;
+
+                ulong aPtr = dat.ReadUInt64At(r, off);
+                if (!dat.TryReadUtf16StringAtVarOffset(aPtr, out string aStr) || aStr.Length == 0)
+                {
+                    continue;
+                }
+
+                nonEmptyZeroRows++;
+                zeroNonEmptyPtrs.Add(aPtr);
+                bool hasCjk = ContainsCommonCjk(aStr);
+                if (hasCjk)
+                {
+                    cjkZeroRows++;
+                }
+
+                foreach (int laterOff in laterOffsets)
+                {
+                    if (dat.ReadUInt64At(r, laterOff) == aPtr)
+                    {
+                        sameRowLaterMatches++;
+                        if (hasCjk)
+                        {
+                            sameRowLaterCjkMatches++;
+                        }
+                        break;
+                    }
+                }
+
+                if (r + 1 < rows)
+                {
+                    nextRowChecked++;
+                    foreach (int otherOff in otherOffsets)
+                    {
+                        if (dat.ReadUInt64At(r + 1, otherOff) == aPtr)
+                        {
+                            nextRowAnyMatches++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (nonEmptyZeroRows == 0)
+            {
+                continue;
+            }
+
+            bool isBorrowed = (sameRowLaterMatches * 100 >= nonEmptyZeroRows * 85)
+                || (cjkZeroRows > 0 && sameRowLaterCjkMatches * 100 >= cjkZeroRows * 85)
+                || (nextRowChecked > 0 && nextRowAnyMatches * 100 >= nextRowChecked * 85);
+
+            if (!isBorrowed && zeroNonEmptyPtrs.Count == 1)
+            {
+                ulong singlePtr = zeroNonEmptyPtrs.First();
+                foreach (int otherOff in otherOffsets)
+                {
+                    HashSet<ulong> otherPtrs = [];
+                    for (int r = 0; r < rows; r++)
+                    {
+                        otherPtrs.Add(dat.ReadUInt64At(r, otherOff));
+                    }
+                    if (otherPtrs.Count > 1 && otherPtrs.Contains(singlePtr))
+                    {
+                        isBorrowed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (isBorrowed)
+            {
+                toRemove.Add(off);
+            }
+        }
+
+        if (toRemove.Count > 0)
+        {
+            candidates.RemoveAll(c => !c.IsArray && toRemove.Contains(c.Offset));
+        }
+    }
+
+    private static bool IsMostlyPrintableAscii(string s)
+    {
+        if (s.Length == 0) return false;
+        int printable = 0;
+        foreach (char c in s)
+        {
+            if (c >= 0x20 && c <= 0x7E) printable++;
+        }
+        return printable * 10 >= s.Length * 8;
     }
 
     private static List<(int Offset, bool IsArray, PairColumnStats Stats, ResolvedColumn? Hint)> ResolveOverlaps(

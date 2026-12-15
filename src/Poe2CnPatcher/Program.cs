@@ -1,10 +1,12 @@
 using System.Text;
 using Poe2CnPatcher.Core;
+using Poe2CnPatcher.Core.Bundles;
 using Poe2CnPatcher.Core.Patch;
 using Poe2CnPatcher.Core.Source;
 
 Console.OutputEncoding = Encoding.UTF8;
 OodleResolver.Register();
+OodleCodec.EnsureInitialized();
 
 return await RunInteractiveMenuAsync();
 
@@ -14,7 +16,7 @@ static async Task<int> RunInteractiveMenuAsync()
     string packFileName = CnDataSource.DefaultSourcePackFileName;
     string defaultExportOutZip = Path.Combine(baseDir, packFileName);
     GameDetectionResult detected = GamePathDetector.DetectAll(baseDir);
-    ResolvedOodleInfo? oodleInfo = OodleResolver.ResolveAvailable();
+    ResolvedOodleInfo? oodleInfo = OodleCodec.ActiveOfficialDllInfo;
     string? defaultGlossary = File.Exists(Path.Combine(baseDir, "custom-glossary.json"))
         ? Path.Combine(baseDir, "custom-glossary.json")
         : null;
@@ -27,7 +29,7 @@ static async Task<int> RunInteractiveMenuAsync()
 
         Console.WriteLine();
         Console.WriteLine("=================================================================");
-        Console.WriteLine("  Poe2CnPatcher v1.4.6 - 《流放之路2》国际服简中汉化工具");
+        Console.WriteLine("  Poe2CnPatcher v1.5.2 - 《流放之路2》国际服简中汉化工具");
         Console.WriteLine("=================================================================");
         if (primaryIntl != null)
         {
@@ -49,9 +51,7 @@ static async Task<int> RunInteractiveMenuAsync()
             ? $"  汉化包 : {importablePacks[0].Path}" + (importablePacks.Count > 1 ? $"（共 {importablePacks.Count} 个）" : string.Empty)
             : $"  汉化包 : 未发现（把 {packFileName} 放在程序同级目录即可自动识别）");
 
-        Console.WriteLine(oodleInfo != null
-            ? $"  运行库 : Oodle 已就绪 ({Path.GetFileName(oodleInfo.Path)})"
-            : "  运行库 : 未找到 Oodle（请放 64 位 oo2core_8/9_win64.dll 到程序同级目录）");
+        Console.WriteLine($"  运行库 : {OodleCodec.ActiveEngineSummary}");
 
         if (defaultGlossary != null)
         {
@@ -150,7 +150,8 @@ static async Task<int> RunInteractiveMenuAsync()
                 case "6":
                 {
                     detected = GamePathDetector.DetectAll(baseDir);
-                    oodleInfo = OodleResolver.ResolveAvailable(forceRefresh: true);
+                    OodleCodec.EnsureInitialized(forceRefresh: true);
+                    oodleInfo = OodleCodec.ActiveOfficialDllInfo;
                     PrintDetectionReport(detected, oodleInfo, baseDir);
                     break;
                 }
@@ -173,6 +174,9 @@ static async Task<int> RunInteractiveMenuAsync()
 
 static async Task BuildAndApplyInTempAsync(string clientPath, string? cnSourcePath, string? glossaryPath)
 {
+    GgpkPatcher.EnsureGameNotRunning();
+    GgpkPatcher.RestoreIfCurrentlyPatched(clientPath);
+
     string tempDir = Path.Combine(Path.GetTempPath(), "Poe2CnPatcher", "build_" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(tempDir);
     string tempZip = Path.Combine(tempDir, CnDataSource.DefaultSourcePackFileName);
@@ -492,7 +496,8 @@ static void PrintDetectionReport(GameDetectionResult result, ResolvedOodleInfo? 
     Console.WriteLine("\n[Oodle 运行库]");
     if (oodleInfo == null)
     {
-        Console.WriteLine("  (未检测到，请将 64 位 oo2core_8/9_win64.dll 放到程序同级目录)");
+        Console.WriteLine("  当前使用: 内置纯开源 Oodle 引擎（零依赖开箱即用，无需额外下载 oo2core.dll）");
+        Console.WriteLine("  可选优化: 若程序同级目录放入 64 位 oo2core_8/9_win64.dll，可自动启用官方压缩以减小写入体积");
     }
     else
     {

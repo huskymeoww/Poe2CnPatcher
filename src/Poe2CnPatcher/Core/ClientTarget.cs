@@ -1,6 +1,8 @@
 using System.Text.Json;
-using LibBundle3;
-using LibBundledGGPK3;
+using LibGGPK3;
+using LibGGPK3.Records;
+using Poe2CnPatcher.Core.Bundles;
+using GgpkFileRecord = LibGGPK3.Records.FileRecord;
 
 namespace Poe2CnPatcher.Core;
 
@@ -12,29 +14,27 @@ public enum ClientContainerKind
 
 public sealed class ClientIndexSession : IDisposable
 {
-    private readonly BundledGGPK? _bundledGgpk;
-    private readonly LibBundle3.Index? _looseIndex;
+    private readonly GGPK? _ggpk;
     private readonly FileStream? _stream;
 
-    public LibBundle3.Index Index { get; }
+    public ManagedBundleIndex Index { get; }
     public ClientContainerKind Kind { get; }
     public uint? GgpkVersion { get; }
     public string Description { get; }
 
-    internal ClientIndexSession(BundledGGPK bundledGgpk, string description)
+    internal ClientIndexSession(GGPK ggpk, FileStream stream, ManagedBundleIndex index, string description)
     {
-        _bundledGgpk = bundledGgpk;
-        Index = bundledGgpk.Index;
+        _ggpk = ggpk;
+        _stream = stream;
+        Index = index;
         Kind = ClientContainerKind.StandaloneGgpk;
-        GgpkVersion = bundledGgpk.Version;
+        GgpkVersion = ggpk.Version;
         Description = description;
     }
 
-    internal ClientIndexSession(LibBundle3.Index looseIndex, FileStream stream, string description)
+    internal ClientIndexSession(ManagedBundleIndex index, string description)
     {
-        _looseIndex = looseIndex;
-        _stream = stream;
-        Index = looseIndex;
+        Index = index;
         Kind = ClientContainerKind.LooseBundles2;
         GgpkVersion = null;
         Description = description;
@@ -42,8 +42,7 @@ public sealed class ClientIndexSession : IDisposable
 
     public void Dispose()
     {
-        _bundledGgpk?.Dispose();
-        _looseIndex?.Dispose();
+        _ggpk?.Dispose();
         _stream?.Dispose();
     }
 }
@@ -275,30 +274,34 @@ public sealed class ClientTarget
         if (IsStandaloneGgpk)
         {
             FileStream fs = new(GgpkPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            GGPK? ggpk = null;
             try
             {
-                BundledGGPK ggpk = new(fs, leaveOpen: false, parsePathsInIndex: false);
-                return new ClientIndexSession(ggpk, $"GGG 独立客户端 ({GgpkPath})");
+                ggpk = new GGPK(fs, leaveOpen: true);
+                if (!ggpk.Root.TryFindNode("Bundles2", out TreeNode? b2Node) || b2Node is not DirectoryRecord b2Dir)
+                {
+                    throw new InvalidDataException($"无法在 GGPK 中定位 Bundles2 目录: {GgpkPath}");
+                }
+                if (!b2Dir.TryFindNode("_.index.bin", out TreeNode? idxNode) || idxNode is not GgpkFileRecord idxFile)
+                {
+                    throw new InvalidDataException($"无法在 GGPK 中定位 Bundles2/_.index.bin: {GgpkPath}");
+                }
+
+                byte[] idxBytes = idxFile.Read();
+                ManagedBundleIndex index = ManagedBundleIndex.Load(idxBytes, new GgpkBundleProvider(b2Dir));
+                return new ClientIndexSession(ggpk, fs, index, $"GGG 独立客户端 ({GgpkPath})");
             }
             catch
             {
+                ggpk?.Dispose();
                 fs.Dispose();
                 throw;
             }
         }
 
-        FileStream indexFs = new(IndexFilePath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        try
-        {
-            DriveBundleFactory factory = new(Bundles2Dir!);
-            LibBundle3.Index index = new(indexFs, leaveOpen: true, parsePaths: false, factory);
-            return new ClientIndexSession(index, indexFs, $"Bundles2 散包客户端 ({GameRootDir})");
-        }
-        catch
-        {
-            indexFs.Dispose();
-            throw;
-        }
+        byte[] looseIdxBytes = File.ReadAllBytes(IndexFilePath!);
+        ManagedBundleIndex looseIndex = ManagedBundleIndex.Load(looseIdxBytes, new DirectoryBundleProvider(Bundles2Dir!));
+        return new ClientIndexSession(looseIndex, $"Bundles2 散包客户端 ({GameRootDir})");
     }
 
     private static string DeriveGameRootFromBundlesDir(string bundlesDir)

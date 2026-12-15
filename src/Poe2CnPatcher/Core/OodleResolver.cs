@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
@@ -13,15 +12,17 @@ public sealed record ResolvedOodleInfo(string Path, string DiscoverySource);
 
 public static partial class OodleResolver
 {
-    private const int ExternalScanBudgetMs = 5000;
+    private const int SteamScanBudgetMs = 1500;
+    private const int EpicScanBudgetMs = 1000;
+    private const int GggScanBudgetMs = 500;
+    private const int WeGameScanBudgetMs = 1200;
+    private const int CommonRootsScanBudgetMs = 1000;
+    private const int UninstallScanBudgetMs = 800;
 
     private static readonly string[] RequiredExports =
     [
         "OodleLZ_Compress",
-        "OodleLZ_Decompress",
-        "OodleLZ_GetCompressedBufferSizeNeeded",
-        "OodleLZ_GetCompressScratchMemBound",
-        "OodleLZDecoder_MemorySizeNeeded"
+        "OodleLZ_Decompress"
     ];
 
     private static readonly HashSet<string> SkipDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
@@ -77,7 +78,6 @@ public static partial class OodleResolver
     ];
 
     private static readonly object SyncLock = new();
-    private static bool _registered;
     private static string? _customDllPath;
     private static bool _cacheInitialized;
     private static ResolvedOodleInfo? _cachedResolved;
@@ -89,15 +89,6 @@ public static partial class OodleResolver
             _customDllPath = customDllPath;
             _cacheInitialized = false;
             _cachedResolved = null;
-
-            if (_registered)
-            {
-                return;
-            }
-
-            Assembly libBundleAssembly = typeof(LibBundle3.Oodle).Assembly;
-            NativeLibrary.SetDllImportResolver(libBundleAssembly, Resolve);
-            _registered = true;
         }
     }
 
@@ -125,34 +116,6 @@ public static partial class OodleResolver
         }
     }
 
-    private static nint Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
-    {
-        if (!libraryName.StartsWith("oo2core", StringComparison.OrdinalIgnoreCase))
-        {
-            return nint.Zero;
-        }
-
-        ResolvedOodleInfo? resolved = ResolveAvailable();
-        if (resolved != null && TryLoadCompatible(resolved.Path, out nint handle))
-        {
-            return handle;
-        }
-
-        if (NativeLibrary.TryLoad(libraryName, assembly, searchPath, out nint fallback))
-        {
-            if (HasAllRequiredExports(fallback))
-            {
-                return fallback;
-            }
-            NativeLibrary.Free(fallback);
-        }
-
-        throw new DllNotFoundException(
-            "未找到兼容的 64 位 Oodle 压缩库（oo2core_8_win64.dll / oo2core_9_win64.dll）。" +
-            "程序已自动扫描程序目录及本机 Steam / Epic / WeGame 等游戏库但未发现可用文件。" +
-            "请自行将 64 位 oo2core_8_win64.dll 或 oo2core_9_win64.dll 放入程序同级目录。");
-    }
-
     private static ResolvedOodleInfo? DiscoverCompatibleOodle()
     {
         HashSet<string> visitedDirs = new(StringComparer.OrdinalIgnoreCase);
@@ -171,54 +134,58 @@ public static partial class OodleResolver
         ResolvedOodleInfo? fromCurDir = TryResolveDirectDirectory(Environment.CurrentDirectory, "当前目录", visitedDirs);
         if (fromCurDir != null) return fromCurDir;
 
-        Stopwatch budget = Stopwatch.StartNew();
-
         if (OperatingSystem.IsWindows())
         {
+            Stopwatch steamBudget = Stopwatch.StartNew();
             foreach (string steamLib in GamePathDetector.GetSteamLibraryRoots())
             {
                 string commonDir = Path.Combine(steamLib, "steamapps", "common");
-                string? hit = SearchInDirectoryTree(commonDir, maxDepth: 5, budget, ExternalScanBudgetMs, visitedDirs);
+                string? hit = SearchInDirectoryTree(commonDir, maxDepth: 6, steamBudget, SteamScanBudgetMs, visitedDirs);
                 if (hit != null) return new ResolvedOodleInfo(hit, "Steam 游戏库");
-                if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+                if (steamBudget.ElapsedMilliseconds >= SteamScanBudgetMs) break;
             }
 
+            Stopwatch epicBudget = Stopwatch.StartNew();
             foreach (string epicDir in GetEpicInstallDirectories())
             {
-                string? hit = SearchInDirectoryTree(epicDir, maxDepth: 5, budget, ExternalScanBudgetMs, visitedDirs);
+                string? hit = SearchInDirectoryTree(epicDir, maxDepth: 6, epicBudget, EpicScanBudgetMs, visitedDirs);
                 if (hit != null) return new ResolvedOodleInfo(hit, "Epic 游戏库");
-                if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+                if (epicBudget.ElapsedMilliseconds >= EpicScanBudgetMs) break;
             }
 
+            Stopwatch gggBudget = Stopwatch.StartNew();
             foreach (string gggDir in GetGggInstallDirectories())
             {
-                string? hit = SearchInDirectoryTree(gggDir, maxDepth: 3, budget, ExternalScanBudgetMs, visitedDirs);
+                string? hit = SearchInDirectoryTree(gggDir, maxDepth: 3, gggBudget, GggScanBudgetMs, visitedDirs);
                 if (hit != null) return new ResolvedOodleInfo(hit, "GGG 游戏目录");
-                if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+                if (gggBudget.ElapsedMilliseconds >= GggScanBudgetMs) break;
             }
 
+            Stopwatch wgBudget = Stopwatch.StartNew();
             foreach (string wgDir in GetWeGameAppDirectories())
             {
-                string? hit = SearchInDirectoryTree(wgDir, maxDepth: 5, budget, ExternalScanBudgetMs, visitedDirs);
+                string? hit = SearchInDirectoryTree(wgDir, maxDepth: 6, wgBudget, WeGameScanBudgetMs, visitedDirs);
                 if (hit != null) return new ResolvedOodleInfo(hit, "WeGame 游戏库");
-                if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+                if (wgBudget.ElapsedMilliseconds >= WeGameScanBudgetMs) break;
             }
         }
 
+        Stopwatch commonBudget = Stopwatch.StartNew();
         foreach (string gameRoot in GetCommonFixedDriveGameRoots())
         {
-            string? hit = SearchInDirectoryTree(gameRoot, maxDepth: 4, budget, ExternalScanBudgetMs, visitedDirs);
+            string? hit = SearchInDirectoryTree(gameRoot, maxDepth: 5, commonBudget, CommonRootsScanBudgetMs, visitedDirs);
             if (hit != null) return new ResolvedOodleInfo(hit, "本机游戏目录");
-            if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+            if (commonBudget.ElapsedMilliseconds >= CommonRootsScanBudgetMs) break;
         }
 
         if (OperatingSystem.IsWindows())
         {
+            Stopwatch uninstallBudget = Stopwatch.StartNew();
             foreach (string appDir in GetUninstallInstallDirectories())
             {
-                string? hit = SearchInDirectoryTree(appDir, maxDepth: 3, budget, ExternalScanBudgetMs, visitedDirs);
+                string? hit = SearchInDirectoryTree(appDir, maxDepth: 3, uninstallBudget, UninstallScanBudgetMs, visitedDirs);
                 if (hit != null) return new ResolvedOodleInfo(hit, "本机已安装软件");
-                if (budget.ElapsedMilliseconds >= ExternalScanBudgetMs) return null;
+                if (uninstallBudget.ElapsedMilliseconds >= UninstallScanBudgetMs) break;
             }
         }
 
@@ -811,6 +778,8 @@ public static partial class OodleResolver
             @"XboxGames",
             @"GOG Games",
             @"Riot Games",
+            @"Battle.net",
+            @"Program Files (x86)\Battle.net",
             @"Ubisoft Game Launcher\games",
             @"Games",
             @"Game"
