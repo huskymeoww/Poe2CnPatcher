@@ -1,6 +1,67 @@
+using System.Text;
 using Poe2CnPatcher.Core.Text;
 
 namespace Poe2CnPatcher.Core.Dat;
+
+public sealed class DatMergeContext(
+    IReadOnlyDictionary<string, byte[]>? intlTables,
+    IReadOnlyDictionary<string, byte[]>? cnTables)
+{
+    private readonly IReadOnlyDictionary<string, byte[]>? _intlTables = intlTables;
+    private readonly IReadOnlyDictionary<string, byte[]>? _cnTables = cnTables;
+    private readonly Dictionary<string, string[]?> _intlRefKeyCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string[]?> _cnRefKeyCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public string[]? GetReferencePrimaryKeys(string referencedTableName, DatSchemaRegistry? schemaRegistry, bool isCn)
+    {
+        if (string.IsNullOrWhiteSpace(referencedTableName))
+        {
+            return null;
+        }
+
+        Dictionary<string, string[]?> cache = isCn ? _cnRefKeyCache : _intlRefKeyCache;
+        if (cache.TryGetValue(referencedTableName, out string[]? cached))
+        {
+            return cached;
+        }
+
+        IReadOnlyDictionary<string, byte[]>? tableSource = isCn ? _cnTables : _intlTables;
+        string[]? keys = null;
+
+        if (tableSource != null && tableSource.TryGetValue(referencedTableName, out byte[]? rawBytes))
+        {
+            try
+            {
+                DatFile refDat = DatFile.Parse(rawBytes);
+                if (refDat.RowCount > 0)
+                {
+                    List<DetectedStringColumn> cols = ColumnDiscovery.AnalyzeStandaloneTable(referencedTableName, refDat, schemaRegistry);
+                    DetectedStringColumn? pkCol = cols
+                        .Where(c => !c.IsArray && c.IsPrimaryKeyCandidate && c.UniqueNonEmptyCount > 0)
+                        .OrderByDescending(c => c.Name.Equals("Id", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+                        .ThenByDescending(c => c.UniqueNonEmptyCount)
+                        .FirstOrDefault();
+
+                    if (pkCol != null && pkCol.UniqueNonEmptyCount * 10 >= refDat.RowCount * 8)
+                    {
+                        keys = new string[refDat.RowCount];
+                        for (int r = 0; r < refDat.RowCount; r++)
+                        {
+                            keys[r] = refDat.TryReadStringSafe(r, pkCol.Offset, out string val) ? val : string.Empty;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                keys = null;
+            }
+        }
+
+        cache[referencedTableName] = keys;
+        return keys;
+    }
+}
 
 public sealed record DatMergeStats(
     string TableName,
@@ -22,6 +83,16 @@ public static class DatMerger
         byte[]? cnSourceBytes,
         DatSchemaRegistry? schemaRegistry,
         TextLocalizer fallbackLocalizer)
+        => MergeTable(tableName, intlEnglishBytes, intlTargetBytes, cnSourceBytes, schemaRegistry, fallbackLocalizer, mergeContext: null);
+
+    public static (byte[] PatchedBytes, DatMergeStats Stats) MergeTable(
+        string tableName,
+        byte[] intlEnglishBytes,
+        byte[] intlTargetBytes,
+        byte[]? cnSourceBytes,
+        DatSchemaRegistry? schemaRegistry,
+        TextLocalizer fallbackLocalizer,
+        DatMergeContext? mergeContext)
     {
         DatFile tcDat = DatFile.Parse(intlTargetBytes);
         if (tcDat.RowCount == 0)
@@ -48,7 +119,7 @@ public static class DatMerger
             if (cnDat.RowCount > 0)
             {
                 List<DetectedStringColumn> cnCols = ColumnDiscovery.AnalyzeStandaloneTable(tableName, cnDat, schemaRegistry);
-                intlToCnRowMap = BuildRowMapping(enDat, tcDat, analysis, cnDat, cnCols);
+                intlToCnRowMap = BuildRowMapping(tableName, enDat, tcDat, analysis, cnDat, cnCols, schemaRegistry, mergeContext);
                 if (intlToCnRowMap.Count > 0)
                 {
                     intlColOffsetToCnCol = BuildColumnMapping(analysis, cnDat, cnCols, intlToCnRowMap);
@@ -218,11 +289,14 @@ public static class DatMerger
     }
 
     private static Dictionary<int, int> BuildRowMapping(
+        string tableName,
         DatFile enDat,
         DatFile tcDat,
         TableColumnAnalysis intlAnalysis,
         DatFile cnDat,
-        List<DetectedStringColumn> cnCols)
+        List<DetectedStringColumn> cnCols,
+        DatSchemaRegistry? schemaRegistry,
+        DatMergeContext? mergeContext)
     {
         Dictionary<int, int> map = new(tcDat.RowCount);
 
@@ -289,6 +363,28 @@ public static class DatMerger
             }
         }
 
+        if (schemaRegistry != null
+            && schemaRegistry.TryGetTable(tableName, out ResolvedTableSchema? tableSchema)
+            && tableSchema != null
+            && tableSchema.RowWidth == tcDat.RowWidth
+            && tableSchema.RowWidth == cnDat.RowWidth)
+        {
+            if (mergeContext != null)
+            {
+                Dictionary<int, int>? fkMap = TryBuildUniqueForeignKeyRowMapping(tcDat, cnDat, tableSchema, schemaRegistry, mergeContext);
+                if (fkMap != null && fkMap.Count > 0)
+                {
+                    return fkMap;
+                }
+            }
+
+            Dictionary<int, int>? compositeMap = TryBuildCompositeStableKeyRowMapping(tcDat, intlAnalysis, cnDat, tableSchema, schemaRegistry, mergeContext);
+            if (compositeMap != null && compositeMap.Count > 0)
+            {
+                return compositeMap;
+            }
+        }
+
         if (cnDat.RowCount == tcDat.RowCount)
         {
             for (int r = 0; r < tcDat.RowCount; r++)
@@ -298,6 +394,186 @@ public static class DatMerger
         }
 
         return map;
+    }
+
+    private static Dictionary<int, int>? TryBuildUniqueForeignKeyRowMapping(
+        DatFile tcDat,
+        DatFile cnDat,
+        ResolvedTableSchema tableSchema,
+        DatSchemaRegistry schemaRegistry,
+        DatMergeContext mergeContext)
+    {
+        List<ResolvedColumn> fkCandidates = tableSchema.Columns
+            .Where(c => !c.IsArray && c.Type == "foreignrow" && !string.IsNullOrEmpty(c.ReferencedTable))
+            .OrderByDescending(c => c.IsUnique ? 1 : 0)
+            .ThenBy(c => c.Offset)
+            .ToList();
+
+        foreach (ResolvedColumn fkCol in fkCandidates)
+        {
+            string[]? intlRefKeys = mergeContext.GetReferencePrimaryKeys(fkCol.ReferencedTable!, schemaRegistry, isCn: false);
+            string[]? cnRefKeys = mergeContext.GetReferencePrimaryKeys(fkCol.ReferencedTable!, schemaRegistry, isCn: true);
+            if (intlRefKeys == null || cnRefKeys == null)
+            {
+                continue;
+            }
+
+            Dictionary<string, int> intlKeyCounts = new(tcDat.RowCount, StringComparer.Ordinal);
+            string?[] intlRowKeys = new string?[tcDat.RowCount];
+            int intlValid = 0;
+
+            for (int r = 0; r < tcDat.RowCount; r++)
+            {
+                string? key = ResolveForeignKeyId(tcDat, r, fkCol.Offset, intlRefKeys);
+                if (key == null) continue;
+                intlRowKeys[r] = key;
+                intlValid++;
+                intlKeyCounts[key] = intlKeyCounts.TryGetValue(key, out int c) ? c + 1 : 1;
+            }
+
+            if (intlValid == 0) continue;
+            if (!fkCol.IsUnique && intlKeyCounts.Count * 10 < intlValid * 9)
+            {
+                continue;
+            }
+
+            Dictionary<string, int> cnKeyToRow = new(cnDat.RowCount, StringComparer.Ordinal);
+            Dictionary<string, int> cnKeyCounts = new(cnDat.RowCount, StringComparer.Ordinal);
+            for (int r = 0; r < cnDat.RowCount; r++)
+            {
+                string? key = ResolveForeignKeyId(cnDat, r, fkCol.Offset, cnRefKeys);
+                if (key == null) continue;
+                cnKeyCounts[key] = cnKeyCounts.TryGetValue(key, out int c) ? c + 1 : 1;
+                cnKeyToRow[key] = r;
+            }
+
+            Dictionary<int, int> map = new(tcDat.RowCount);
+            for (int r = 0; r < tcDat.RowCount; r++)
+            {
+                string? key = intlRowKeys[r];
+                if (key == null) continue;
+                if (intlKeyCounts[key] == 1 && cnKeyCounts.TryGetValue(key, out int cnCnt) && cnCnt == 1)
+                {
+                    map[r] = cnKeyToRow[key];
+                }
+            }
+
+            int minRequired = Math.Max(1, Math.Min(10, Math.Min(tcDat.RowCount, cnDat.RowCount) / 4));
+            if (map.Count >= minRequired)
+            {
+                return map;
+            }
+        }
+
+        return null;
+    }
+
+    private static Dictionary<int, int>? TryBuildCompositeStableKeyRowMapping(
+        DatFile tcDat,
+        TableColumnAnalysis intlAnalysis,
+        DatFile cnDat,
+        ResolvedTableSchema tableSchema,
+        DatSchemaRegistry schemaRegistry,
+        DatMergeContext? mergeContext)
+    {
+        List<(int Offset, string[] IntlRefKeys, string[] CnRefKeys)> fkParts = [];
+        if (mergeContext != null)
+        {
+            foreach (ResolvedColumn col in tableSchema.Columns)
+            {
+                if (col.IsArray || col.Type != "foreignrow" || string.IsNullOrEmpty(col.ReferencedTable)) continue;
+                string[]? intlRef = mergeContext.GetReferencePrimaryKeys(col.ReferencedTable, schemaRegistry, isCn: false);
+                string[]? cnRef = mergeContext.GetReferencePrimaryKeys(col.ReferencedTable, schemaRegistry, isCn: true);
+                if (intlRef != null && cnRef != null)
+                {
+                    fkParts.Add((col.Offset, intlRef, cnRef));
+                    if (fkParts.Count >= 3) break;
+                }
+            }
+        }
+
+        List<int> stableStringOffsets = intlAnalysis.AllStringColumns
+            .Where(c => !c.IsArray && !c.IsLocalized && c.DiffRowCount == 0 && c.NonEmptyRowCount > 0)
+            .OrderByDescending(c => c.UniqueNonEmptyCount)
+            .ThenBy(c => c.Offset)
+            .Take(4)
+            .Select(c => c.Offset)
+            .ToList();
+
+        if (fkParts.Count == 0 && stableStringOffsets.Count == 0)
+        {
+            return null;
+        }
+
+        string? BuildSignature(DatFile dat, int row, bool isCn)
+        {
+            StringBuilder sb = new(64);
+            bool anyNonEmpty = false;
+
+            foreach (var fk in fkParts)
+            {
+                string? val = ResolveForeignKeyId(dat, row, fk.Offset, isCn ? fk.CnRefKeys : fk.IntlRefKeys);
+                if (!string.IsNullOrEmpty(val)) anyNonEmpty = true;
+                sb.Append(val ?? string.Empty);
+                sb.Append('\u001F');
+            }
+
+            foreach (int off in stableStringOffsets)
+            {
+                string val = dat.TryReadStringSafe(row, off, out string s) ? s : string.Empty;
+                if (val.Length > 0) anyNonEmpty = true;
+                sb.Append(val);
+                sb.Append('\u001F');
+            }
+
+            return anyNonEmpty ? sb.ToString() : null;
+        }
+
+        Dictionary<string, int> intlSigCounts = new(tcDat.RowCount, StringComparer.Ordinal);
+        string?[] intlSigs = new string?[tcDat.RowCount];
+        for (int r = 0; r < tcDat.RowCount; r++)
+        {
+            string? sig = BuildSignature(tcDat, r, isCn: false);
+            if (sig == null) continue;
+            intlSigs[r] = sig;
+            intlSigCounts[sig] = intlSigCounts.TryGetValue(sig, out int c) ? c + 1 : 1;
+        }
+
+        Dictionary<string, int> cnSigCounts = new(cnDat.RowCount, StringComparer.Ordinal);
+        Dictionary<string, int> cnSigToRow = new(cnDat.RowCount, StringComparer.Ordinal);
+        for (int r = 0; r < cnDat.RowCount; r++)
+        {
+            string? sig = BuildSignature(cnDat, r, isCn: true);
+            if (sig == null) continue;
+            cnSigCounts[sig] = cnSigCounts.TryGetValue(sig, out int c) ? c + 1 : 1;
+            cnSigToRow[sig] = r;
+        }
+
+        Dictionary<int, int> map = new(tcDat.RowCount);
+        for (int r = 0; r < tcDat.RowCount; r++)
+        {
+            string? sig = intlSigs[r];
+            if (sig == null) continue;
+            if (intlSigCounts[sig] == 1 && cnSigCounts.TryGetValue(sig, out int cnCnt) && cnCnt == 1)
+            {
+                map[r] = cnSigToRow[sig];
+            }
+        }
+
+        int minRequired = Math.Max(1, Math.Min(10, Math.Min(tcDat.RowCount, cnDat.RowCount) / 10));
+        return map.Count >= minRequired ? map : null;
+    }
+
+    private static string? ResolveForeignKeyId(DatFile dat, int row, int offset, string[] refKeys)
+    {
+        ulong fkRow = dat.ReadUInt64At(row, offset);
+        if (fkRow >= (ulong)refKeys.Length)
+        {
+            return null;
+        }
+
+        string key = refKeys[(int)fkRow];
+        return key.Length > 0 ? key : null;
     }
 
     private static Dictionary<int, DetectedStringColumn> BuildColumnMapping(

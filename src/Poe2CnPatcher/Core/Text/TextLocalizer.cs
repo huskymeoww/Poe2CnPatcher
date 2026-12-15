@@ -9,10 +9,11 @@ public sealed partial class TextLocalizer
 {
     private readonly Opencc _opencc;
     private readonly Dictionary<string, string> _keywordToCnLabel = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _keywordPairToCnLabel = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(string From, string To)> _preRules = [];
     private readonly List<(string From, string To)> _postRules = [];
 
-    public int KeywordRuleCount => _keywordToCnLabel.Count;
+    public int KeywordRuleCount => _keywordToCnLabel.Count + _keywordPairToCnLabel.Count;
 
     public int PreRuleCount => _preRules.Count;
 
@@ -21,7 +22,8 @@ public sealed partial class TextLocalizer
     public TextLocalizer(
         IReadOnlyDictionary<string, string>? autoPhraseGlossary = null,
         string? customGlossaryPath = null,
-        IReadOnlyDictionary<string, string>? keywordToCnLabel = null)
+        IReadOnlyDictionary<string, string>? keywordToCnLabel = null,
+        IReadOnlyDictionary<string, string>? keywordPairToCnLabel = null)
     {
         _opencc = new Opencc("t2s");
 
@@ -32,6 +34,17 @@ public sealed partial class TextLocalizer
                 if (!string.IsNullOrWhiteSpace(kw) && !string.IsNullOrWhiteSpace(label))
                 {
                     _keywordToCnLabel[kw] = label;
+                }
+            }
+        }
+
+        if (keywordPairToCnLabel != null)
+        {
+            foreach ((string pairKey, string label) in keywordPairToCnLabel)
+            {
+                if (!string.IsNullOrWhiteSpace(pairKey) && !string.IsNullOrWhiteSpace(label))
+                {
+                    _keywordPairToCnLabel[pairKey] = label;
                 }
             }
         }
@@ -100,10 +113,24 @@ public sealed partial class TextLocalizer
             {
                 string kw = m.Groups["kw"].Value;
                 string origDisp = m.Groups["disp"].Value;
-                string localizedDisp = _keywordToCnLabel.TryGetValue(kw, out string? officialLabel)
-                                       && origDisp.Length <= officialLabel.Length + 4
-                    ? officialLabel
-                    : ConvertPlainSegment(origDisp);
+                string trimmedDisp = origDisp.Trim();
+                string pairKey = string.Concat(kw.Trim(), "\u001F", trimmedDisp);
+                string localizedDisp;
+
+                if (_keywordPairToCnLabel.TryGetValue(pairKey, out string? exactPairLabel))
+                {
+                    localizedDisp = exactPairLabel;
+                }
+                else if (_keywordToCnLabel.TryGetValue(kw, out string? officialLabel)
+                         && trimmedDisp.Length <= officialLabel.Length + 2
+                         && !HasNegationPrefixConflict(trimmedDisp, officialLabel))
+                {
+                    localizedDisp = officialLabel;
+                }
+                else
+                {
+                    localizedDisp = ConvertPlainSegment(origDisp);
+                }
 
                 sb.Append('[');
                 sb.Append(kw);
@@ -155,6 +182,13 @@ public sealed partial class TextLocalizer
         }
 
         return text;
+    }
+
+    private static bool HasNegationPrefixConflict(string origDisp, string candidateLabel)
+    {
+        bool origNeg = origDisp.Length > 0 && origDisp[0] is '非' or '未' or '无' or '無' or '不';
+        bool candNeg = candidateLabel.Length > 0 && candidateLabel[0] is '非' or '未' or '无' or '無' or '不';
+        return origNeg && !candNeg;
     }
 
     private static bool ContainsCjk(string s)

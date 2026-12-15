@@ -24,6 +24,12 @@ public sealed class DatTableSchema
     public List<DatColumnSchema> Columns { get; set; } = [];
 }
 
+public sealed class DatColumnReferenceSchema
+{
+    [JsonPropertyName("table")]
+    public string? Table { get; set; }
+}
+
 public sealed class DatColumnSchema
 {
     [JsonPropertyName("name")]
@@ -49,6 +55,9 @@ public sealed class DatColumnSchema
 
     [JsonPropertyName("files")]
     public List<string>? Files { get; set; }
+
+    [JsonPropertyName("references")]
+    public DatColumnReferenceSchema? References { get; set; }
 }
 
 public sealed record ResolvedColumn(
@@ -61,7 +70,8 @@ public sealed record ResolvedColumn(
     bool IsInterval,
     bool IsFilePath,
     int Offset,
-    int ByteSize);
+    int ByteSize,
+    string? ReferencedTable = null);
 
 public sealed class ResolvedTableSchema
 {
@@ -153,7 +163,8 @@ public sealed class DatSchemaRegistry
                 IsInterval: col.Interval,
                 IsFilePath: isFilePath,
                 Offset: offset,
-                ByteSize: size));
+                ByteSize: size,
+                ReferencedTable: col.References?.Table));
             offset += size;
         }
 

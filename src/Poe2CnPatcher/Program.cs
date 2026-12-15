@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Text;
 using Poe2CnPatcher.Core;
 using Poe2CnPatcher.Core.Bundles;
 using Poe2CnPatcher.Core.Patch;
 using Poe2CnPatcher.Core.Source;
 using Poe2CnPatcher.Core.Ui;
+using Poe2CnPatcher.Core.Update;
 
 Console.OutputEncoding = Encoding.UTF8;
 OodleResolver.Register();
@@ -14,6 +16,12 @@ return await RunInteractiveMenuAsync();
 static async Task<int> RunInteractiveMenuAsync()
 {
     string baseDir = AppContext.BaseDirectory;
+    string? currentExePath = Environment.ProcessPath;
+    Version currentVersion = AppUpdater.GetCurrentVersion();
+    AppUpdater.CleanupStaleUpdateFiles(baseDir, currentExePath);
+
+    Task<UpdateCheckResult> startupUpdateTask = AppUpdater.CheckForUpdatesAsync(timeoutSeconds: 5);
+
     string packFileName = CnDataSource.DefaultSourcePackFileName;
     string defaultExportOutZip = Path.Combine(baseDir, packFileName);
     GameDetectionResult detected = GamePathDetector.DetectAll(baseDir);
@@ -23,6 +31,13 @@ static async Task<int> RunInteractiveMenuAsync()
         : null;
     UiFontOptions selectedFont = UiFontOptions.Default;
 
+    if (!startupUpdateTask.IsCompleted)
+    {
+        Console.WriteLine("正在自动探测 GitHub / Gitee 最新版本...");
+    }
+    UpdateCheckResult? latestUpdateCheck = await WaitStartupUpdateCheckAsync(startupUpdateTask);
+    bool hasPromptedAutoUpdate = false;
+
     while (true)
     {
         DetectedGamePath? primaryIntl = detected.PrimaryInternationalClient;
@@ -31,7 +46,7 @@ static async Task<int> RunInteractiveMenuAsync()
 
         Console.WriteLine();
         Console.WriteLine("=================================================================");
-        Console.WriteLine("  Poe2CnPatcher v1.6.0 - 《流放之路2》国际服简中汉化工具");
+        Console.WriteLine($"  Poe2CnPatcher v{currentVersion} - 《流放之路2》国际服简中汉化工具");
         Console.WriteLine("=================================================================");
         PrintProjectBanner();
         if (primaryIntl != null)
@@ -62,6 +77,53 @@ static async Task<int> RunInteractiveMenuAsync()
             Console.WriteLine($"  词典   : {defaultGlossary}");
         }
 
+        PrintUpdateStatusSection(latestUpdateCheck, currentVersion);
+
+        if (!hasPromptedAutoUpdate && latestUpdateCheck != null && latestUpdateCheck.HasNewVersion)
+        {
+            hasPromptedAutoUpdate = true;
+            LocalPackZipStatus packStatus = await AppUpdater.CheckLocalPackZipStatusAsync(latestUpdateCheck, baseDir);
+            bool needZip = packStatus is LocalPackZipStatus.Missing or LocalPackZipStatus.Outdated;
+            string promptText = needZip
+                ? "是否立即下载并更新 Poe2CnPatcher.exe 与汉化包？(Y/n，直接回车更新): "
+                : "是否立即下载并更新 Poe2CnPatcher.exe？（本地汉化包已是最新，自动跳过下载）(Y/n，直接回车更新): ";
+            Console.Write(promptText);
+            string? autoAns = Console.ReadLine();
+            if (autoAns != null)
+            {
+                string trimmed = autoAns.Trim();
+                if (trimmed.Length == 0
+                    || trimmed.Equals("y", StringComparison.OrdinalIgnoreCase)
+                    || trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        bool shouldExit = await ExecuteUpdateAndRestartIfNeededAsync(
+                            latestUpdateCheck,
+                            baseDir,
+                            currentExePath,
+                            updateExe: true,
+                            updatePackZip: needZip,
+                            forceRedownloadPackZip: false);
+                        if (shouldExit)
+                        {
+                            return 0;
+                        }
+                        detected = GamePathDetector.DetectAll(baseDir);
+                        importablePacks = BuildImportZipCandidates(baseDir);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[更新失败] {ex.Message}");
+                    }
+                }
+                else
+                {
+                    Console.WriteLine("[提示] 已跳过本次自动更新，可随时在主菜单选 [8] 检查更新。");
+                }
+            }
+        }
+
         Console.WriteLine("-----------------------------------------------------------------");
         Console.WriteLine("  [1] 国服汉化（已装国服客户端，推荐）");
         Console.WriteLine($"  [2] 导入汉化包（使用 {packFileName}，推荐）");
@@ -70,6 +132,7 @@ static async Task<int> RunInteractiveMenuAsync()
         Console.WriteLine($"  [5] 导出国服汉化包（生成 {packFileName} 分享给他人）");
         Console.WriteLine("  [6] 字体设置（国服 / 国际服 / 拖入自定义字体）");
         Console.WriteLine("  [7] 刷新检测路径");
+        Console.WriteLine("  [8] 检查更新（自动优选 GitHub / Gitee 更新工具与汉化包）");
         Console.WriteLine("  [0] 退出");
         Console.WriteLine("-----------------------------------------------------------------");
         Console.Write("请输入编号并按 Enter: ");
@@ -178,6 +241,84 @@ static async Task<int> RunInteractiveMenuAsync()
                     OodleCodec.EnsureInitialized(forceRefresh: true);
                     oodleInfo = OodleCodec.ActiveOfficialDllInfo;
                     PrintDetectionReport(detected, oodleInfo, baseDir);
+                    break;
+                }
+                case "8":
+                {
+                    Console.WriteLine("[更新] 正在并发探测 GitHub 与 Gitee 最新 Release ...");
+                    latestUpdateCheck = await AppUpdater.CheckForUpdatesAsync(timeoutSeconds: 8);
+                    PrintManualUpdateProbeReport(latestUpdateCheck);
+                    if (latestUpdateCheck.PreferredRelease == null)
+                    {
+                        break;
+                    }
+
+                    if (latestUpdateCheck.HasNewVersion)
+                    {
+                        PrintUpdateStatusSection(latestUpdateCheck, currentVersion);
+                        LocalPackZipStatus packStatus = await AppUpdater.CheckLocalPackZipStatusAsync(latestUpdateCheck, baseDir);
+                        bool needZip = packStatus is LocalPackZipStatus.Missing or LocalPackZipStatus.Outdated;
+                        string targetSummary = needZip
+                            ? $"Poe2CnPatcher.exe 与 {packFileName}"
+                            : "Poe2CnPatcher.exe（本地汉化包已是最新，自动跳过）";
+                        if (ConfirmRisk($"即将拉取 {latestUpdateCheck.PreferredRelease.TagName} 并替换 {targetSummary}"))
+                        {
+                            bool shouldExit = await ExecuteUpdateAndRestartIfNeededAsync(
+                                latestUpdateCheck,
+                                baseDir,
+                                currentExePath,
+                                updateExe: true,
+                                updatePackZip: needZip,
+                                forceRedownloadPackZip: false);
+                            if (shouldExit)
+                            {
+                                return 0;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (!string.IsNullOrWhiteSpace(latestUpdateCheck.ReleaseNotes))
+                        {
+                            Console.WriteLine($"最新 Release ({latestUpdateCheck.PreferredRelease.TagName}) 说明：");
+                            foreach (string line in latestUpdateCheck.ReleaseNotes.Split(Environment.NewLine))
+                            {
+                                Console.WriteLine("  " + line);
+                            }
+                        }
+
+                        LocalPackZipStatus packStatus = await AppUpdater.CheckLocalPackZipStatusAsync(latestUpdateCheck, baseDir);
+                        if (packStatus == LocalPackZipStatus.UpToDate)
+                        {
+                            WriteColoredLine($"[完成] 当前工具 (v{currentVersion}) 与本地汉化包 ({packFileName}) 均已是最新版本，无需更新。", ConsoleColor.Green);
+                        }
+                        else if (packStatus == LocalPackZipStatus.Outdated)
+                        {
+                            if (ConfirmRisk($"检测到远端 {packFileName} 与本地不一致，将下载并更新本地汉化包"))
+                            {
+                                await ExecuteUpdateAndRestartIfNeededAsync(
+                                    latestUpdateCheck,
+                                    baseDir,
+                                    currentExePath,
+                                    updateExe: false,
+                                    updatePackZip: true,
+                                    forceRedownloadPackZip: true);
+                            }
+                        }
+                        else if (packStatus == LocalPackZipStatus.Missing)
+                        {
+                            if (ConfirmRisk($"本地目录尚未放置 {packFileName}，将从优选源下载最新汉化包"))
+                            {
+                                await ExecuteUpdateAndRestartIfNeededAsync(
+                                    latestUpdateCheck,
+                                    baseDir,
+                                    currentExePath,
+                                    updateExe: false,
+                                    updatePackZip: true,
+                                    forceRedownloadPackZip: false);
+                            }
+                        }
+                    }
                     break;
                 }
                 default:
@@ -740,6 +881,153 @@ static void PrintDetectionReport(GameDetectionResult result, ResolvedOodleInfo? 
         Console.WriteLine($"  1. {oodleInfo.Path}");
         Console.WriteLine($"     来源: {oodleInfo.DiscoverySource}");
     }
+}
+
+static async Task<UpdateCheckResult?> WaitStartupUpdateCheckAsync(Task<UpdateCheckResult> probeTask)
+{
+    try
+    {
+        Task completed = await Task.WhenAny(probeTask, Task.Delay(TimeSpan.FromSeconds(5)));
+        return completed == probeTask ? await probeTask : null;
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+static string FormatSourceLatencies(UpdateCheckResult check)
+{
+    List<string> parts = [];
+    foreach (ReleaseProbeResult p in check.ProbeResults.OrderBy(x => x.Succeeded ? 0 : 1).ThenBy(x => x.LatencyMs))
+    {
+        if (p.Succeeded)
+        {
+            bool isPreferred = check.PreferredRelease != null && check.PreferredRelease.Source == p.Source;
+            parts.Add($"{p.SourceName} {p.LatencyMs}ms" + (isPreferred ? " [优选]" : string.Empty));
+        }
+        else
+        {
+            parts.Add($"{p.SourceName} 不可达");
+        }
+    }
+    return string.Join(" | ", parts);
+}
+
+static void PrintUpdateStatusSection(UpdateCheckResult? check, Version currentVersion)
+{
+    if (check == null)
+    {
+        WriteColoredLine("-----------------------------------------------------------------", ConsoleColor.DarkYellow);
+        WriteColoredLine("  ★ 版本更新 : 检测超时/离线（可按 [8] 手动检查更新）", ConsoleColor.DarkYellow);
+        return;
+    }
+
+    if (check.PreferredRelease == null)
+    {
+        WriteColoredLine("-----------------------------------------------------------------", ConsoleColor.DarkYellow);
+        WriteColoredLine("  ★ 版本更新 : 暂无法连接 GitHub / Gitee 更新源（可按 [8] 手动检查）", ConsoleColor.DarkYellow);
+        return;
+    }
+
+    string sourcesText = FormatSourceLatencies(check);
+    if (check.HasNewVersion)
+    {
+        WriteColoredLine("=================================================================", ConsoleColor.Green);
+        WriteColoredLine(
+            $"  ★ 发现新版本 {check.PreferredRelease.TagName}！（当前 v{currentVersion} | {sourcesText}）",
+            ConsoleColor.Yellow,
+            ConsoleColor.DarkGreen);
+        WriteColoredLine("  更新说明：", ConsoleColor.Green);
+        if (string.IsNullOrWhiteSpace(check.ReleaseNotes))
+        {
+            WriteColoredLine("    （该版本未填写更新说明）", ConsoleColor.White);
+        }
+        else
+        {
+            foreach (string line in check.ReleaseNotes.Split(Environment.NewLine))
+            {
+                WriteColoredLine("    " + line, ConsoleColor.Yellow);
+            }
+        }
+        WriteColoredLine("=================================================================", ConsoleColor.Green);
+    }
+    else
+    {
+        WriteColoredLine("=================================================================", ConsoleColor.Green);
+        WriteColoredLine(
+            $"  ★ 版本更新 : 当前为最新版本 v{currentVersion}，无需更新（{sourcesText}）",
+            ConsoleColor.Green);
+        WriteColoredLine("=================================================================", ConsoleColor.Green);
+    }
+}
+
+static void PrintManualUpdateProbeReport(UpdateCheckResult check)
+{
+    foreach (ReleaseProbeResult p in check.ProbeResults)
+    {
+        if (p.Succeeded)
+        {
+            Console.WriteLine($"  - {p.SourceName,-6} : {p.TagName} ({p.LatencyMs}ms)");
+        }
+        else
+        {
+            Console.WriteLine($"  - {p.SourceName,-6} : 检测失败 ({p.ErrorMessage})");
+        }
+    }
+
+    if (check.PreferredRelease == null)
+    {
+        Console.WriteLine("[提示] GitHub 与 Gitee 均未能连接，请检查网络或代理后重试。");
+    }
+    else if (!check.HasNewVersion)
+    {
+        WriteColoredLine($"[完成] 当前为最新版本 v{check.CurrentVersion}，无需更新（远程最新: {check.PreferredRelease.TagName}）。", ConsoleColor.Green);
+    }
+}
+
+static async Task<bool> ExecuteUpdateAndRestartIfNeededAsync(
+    UpdateCheckResult check,
+    string baseDir,
+    string? currentExePath,
+    bool updateExe,
+    bool updatePackZip,
+    bool forceRedownloadPackZip)
+{
+    UpdateApplyResult applied = await AppUpdater.DownloadAndApplyUpdateAsync(
+        check,
+        baseDir,
+        currentExePath,
+        updateExe: updateExe,
+        updatePackZip: updatePackZip,
+        forceRedownloadPackZip: forceRedownloadPackZip);
+
+    if (applied.ExeUpdated && !string.IsNullOrWhiteSpace(applied.UpdatedExePath))
+    {
+        WriteColoredLine("[完成] 新版程序与汉化包已更新替换完成，正在自动启动新版程序...", ConsoleColor.Green);
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = applied.UpdatedExePath,
+                WorkingDirectory = baseDir,
+                UseShellExecute = true
+            });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[提示] 自动重启失败 ({ex.Message})，请关闭当前窗口后重新双击 {Path.GetFileName(applied.UpdatedExePath)}。");
+            return true;
+        }
+    }
+
+    if (updateExe && !AppUpdater.CanSelfReplaceExecutable(currentExePath))
+    {
+        Console.WriteLine("[提示] 当前非独立单文件 exe 运行环境，已跳过自动替换可执行文件。");
+    }
+
+    return false;
 }
 
 static void PrintProjectBanner()

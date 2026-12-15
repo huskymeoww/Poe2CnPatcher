@@ -169,8 +169,12 @@ public static class PatchBuilder
             ? intlCsdFiles.Values.Concat(cnSource.CsdFiles.Values)
             : intlCsdFiles.Values;
         OfficialCsdGlossary autoGlossary = CsdLocalizer.ExtractOfficialGlossary(glossarySources);
-        TextLocalizer textLocalizer = new(autoGlossary.SafePhraseTwToCn, options.CustomGlossaryPath, autoGlossary.KeywordToCnLabel);
-        Console.WriteLine($"[术语] 从官方 .csd 自动提炼精确 Keyword 映射 {autoGlossary.KeywordToCnLabel.Count} 条、安全长专有名词 {autoGlossary.SafePhraseTwToCn.Count} 条，总前置规则 {textLocalizer.PreRuleCount} 条");
+        TextLocalizer textLocalizer = new(
+            autoGlossary.SafePhraseTwToCn,
+            options.CustomGlossaryPath,
+            autoGlossary.KeywordToCnLabel,
+            autoGlossary.KeywordPairToCnLabel);
+        Console.WriteLine($"[术语] 从官方 .csd 自动提炼精确 Keyword 映射 {autoGlossary.KeywordToCnLabel.Count} 条、精确配对 {autoGlossary.KeywordPairToCnLabel?.Count ?? 0} 条、安全长专有名词 {autoGlossary.SafePhraseTwToCn.Count} 条，总前置规则 {textLocalizer.PreRuleCount} 条");
 
         Dictionary<string, byte[]> patchFiles = new(StringComparer.OrdinalIgnoreCase);
         PatchBuildReport report = new()
@@ -203,6 +207,9 @@ public static class PatchBuilder
         Console.WriteLine($"[构建] .csd 合并完成: 修改 {patchFiles.Count} 个文件 (外部国服块={report.CsdBlocksFromExternalCn}, 国际服自带官简块={report.CsdBlocksFromBuiltinSc}, 兜底转换块={report.CsdBlocksFromFallback})");
 
         Console.WriteLine("[构建] 正在合并 data/balance/traditional chinese/*.datc64 ...");
+        DatMergeContext? mergeContext = cnSource != null
+            ? new DatMergeContext(intlEnTables, cnSource.DatTables)
+            : null;
         foreach ((string tableName, byte[] tcBytes) in intlTcTables.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase))
         {
             byte[] enBytes = intlEnTables.TryGetValue(tableName, out byte[]? foundEn) ? foundEn : tcBytes;
@@ -210,7 +217,7 @@ public static class PatchBuilder
             cnSource?.DatTables.TryGetValue(tableName, out cnBytes);
 
             (byte[] patchedDat, DatMergeStats stats) = DatMerger.MergeTable(
-                tableName, enBytes, tcBytes, cnBytes, schemaRegistry, textLocalizer);
+                tableName, enBytes, tcBytes, cnBytes, schemaRegistry, textLocalizer, mergeContext);
 
             report.DatTablesProcessed++;
             report.TableDetails.Add(stats);

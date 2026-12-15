@@ -13,7 +13,8 @@ public sealed record CsdMergeStats(
 
 public sealed record OfficialCsdGlossary(
     Dictionary<string, string> KeywordToCnLabel,
-    Dictionary<string, string> SafePhraseTwToCn);
+    Dictionary<string, string> SafePhraseTwToCn,
+    Dictionary<string, string>? KeywordPairToCnLabel = null);
 
 public static partial class CsdLocalizer
 {
@@ -23,6 +24,7 @@ public static partial class CsdLocalizer
     public static OfficialCsdGlossary ExtractOfficialGlossary(IEnumerable<byte[]> csdFilesBytes)
     {
         Dictionary<string, Dictionary<string, int>> kwVotes = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, Dictionary<string, int>> kwPairVotes = new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, Dictionary<string, int>> phraseVotes = new(StringComparer.Ordinal);
         OpenccNetLib.Opencc t2s = new("t2s");
 
@@ -37,8 +39,8 @@ public static partial class CsdLocalizer
 
                 if (block.LangSections.TryGetValue(LangSimplified, out List<string>? scLines))
                 {
-                    Dictionary<string, string> scKw = ExtractKeywordsFromLines(scLines);
-                    foreach ((string kw, string scLabel) in scKw)
+                    List<(string Keyword, string Label)> scTags = ExtractKeywordOccurrencesFromLines(scLines);
+                    foreach ((string kw, string scLabel) in scTags)
                     {
                         if (!IsCleanGlossaryTerm(scLabel, minLength: 1)) continue;
                         if (!kwVotes.TryGetValue(kw, out Dictionary<string, int>? counts))
@@ -51,25 +53,70 @@ public static partial class CsdLocalizer
 
                     if (block.LangSections.TryGetValue(LangTraditional, out List<string>? tcLines))
                     {
-                        Dictionary<string, string> tcKw = ExtractKeywordsFromLines(tcLines);
-                        foreach ((string key, string tcLabel) in tcKw)
-                        {
-                            if (!scKw.TryGetValue(key, out string? scLabel)) continue;
-                            if (!IsCleanGlossaryTerm(tcLabel, minLength: 3) || !IsCleanGlossaryTerm(scLabel, minLength: 2)) continue;
-                            if (string.Equals(tcLabel, scLabel, StringComparison.Ordinal)) continue;
+                        List<(string Keyword, string Label)> tcTags = ExtractKeywordOccurrencesFromLines(tcLines);
 
-                            string tcSimple = t2s.Convert(tcLabel);
-                            if (scLabel.Contains(tcSimple, StringComparison.Ordinal) || tcSimple.Contains(scLabel, StringComparison.Ordinal))
+                        Dictionary<string, List<string>> tcByKw = new(StringComparer.OrdinalIgnoreCase);
+                        foreach ((string kw, string label) in tcTags)
+                        {
+                            if (!tcByKw.TryGetValue(kw, out List<string>? list))
+                            {
+                                list = [];
+                                tcByKw[kw] = list;
+                            }
+                            list.Add(label);
+                        }
+
+                        Dictionary<string, List<string>> scByKw = new(StringComparer.OrdinalIgnoreCase);
+                        foreach ((string kw, string label) in scTags)
+                        {
+                            if (!scByKw.TryGetValue(kw, out List<string>? list))
+                            {
+                                list = [];
+                                scByKw[kw] = list;
+                            }
+                            list.Add(label);
+                        }
+
+                        foreach ((string kw, List<string> tcList) in tcByKw)
+                        {
+                            if (!scByKw.TryGetValue(kw, out List<string>? scList) || tcList.Count != scList.Count)
                             {
                                 continue;
                             }
 
-                            if (!phraseVotes.TryGetValue(tcLabel, out Dictionary<string, int>? pCounts))
+                            for (int idx = 0; idx < tcList.Count; idx++)
                             {
-                                pCounts = new Dictionary<string, int>(StringComparer.Ordinal);
-                                phraseVotes[tcLabel] = pCounts;
+                                string tcLabel = tcList[idx];
+                                string scLabel = scList[idx];
+                                if (!IsCleanGlossaryTerm(tcLabel, minLength: 1) || !IsCleanGlossaryTerm(scLabel, minLength: 1))
+                                {
+                                    continue;
+                                }
+
+                                string pairKey = BuildKeywordPairKey(kw, tcLabel);
+                                if (!kwPairVotes.TryGetValue(pairKey, out Dictionary<string, int>? pairCounts))
+                                {
+                                    pairCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                                    kwPairVotes[pairKey] = pairCounts;
+                                }
+                                pairCounts[scLabel] = pairCounts.TryGetValue(scLabel, out int pCur) ? pCur + 1 : 1;
+
+                                if (tcLabel.Length < 3 || scLabel.Length < 2) continue;
+                                if (string.Equals(tcLabel, scLabel, StringComparison.Ordinal)) continue;
+
+                                string tcSimple = t2s.Convert(tcLabel);
+                                if (scLabel.Contains(tcSimple, StringComparison.Ordinal) || tcSimple.Contains(scLabel, StringComparison.Ordinal))
+                                {
+                                    continue;
+                                }
+
+                                if (!phraseVotes.TryGetValue(tcLabel, out Dictionary<string, int>? pCounts))
+                                {
+                                    pCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+                                    phraseVotes[tcLabel] = pCounts;
+                                }
+                                pCounts[scLabel] = pCounts.TryGetValue(scLabel, out int cur) ? cur + 1 : 1;
                             }
-                            pCounts[scLabel] = pCounts.TryGetValue(scLabel, out int cur) ? cur + 1 : 1;
                         }
                     }
                 }
@@ -79,7 +126,47 @@ public static partial class CsdLocalizer
         Dictionary<string, string> keywordMap = new(StringComparer.OrdinalIgnoreCase);
         foreach ((string kw, Dictionary<string, int> counts) in kwVotes)
         {
-            keywordMap[kw] = counts.OrderByDescending(kv => kv.Value).First().Key;
+            List<KeyValuePair<string, int>> ordered = counts.OrderByDescending(kv => kv.Value).ToList();
+            if (ordered.Count == 0) continue;
+
+            int totalVotes = ordered.Sum(kv => kv.Value);
+            string topLabel = ordered[0].Key;
+            int topVotes = ordered[0].Value;
+
+            if (ordered.Count == 1)
+            {
+                keywordMap[kw] = topLabel;
+                continue;
+            }
+
+            bool hasCompetingMeaning = false;
+            for (int i = 1; i < ordered.Count; i++)
+            {
+                string alt = ordered[i].Key;
+                int altVotes = ordered[i].Value;
+                if (altVotes >= 2 || altVotes * 20 >= totalVotes || HasPolarityConflict(topLabel, alt))
+                {
+                    hasCompetingMeaning = true;
+                    break;
+                }
+            }
+
+            if (!hasCompetingMeaning && topVotes * 100 >= totalVotes * 95)
+            {
+                keywordMap[kw] = topLabel;
+            }
+        }
+
+        Dictionary<string, string> keywordPairMap = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((string pairKey, Dictionary<string, int> counts) in kwPairVotes)
+        {
+            List<KeyValuePair<string, int>> ordered = counts.OrderByDescending(kv => kv.Value).ToList();
+            if (ordered.Count == 0) continue;
+            int totalVotes = ordered.Sum(kv => kv.Value);
+            if (ordered[0].Value * 100 >= totalVotes * 70)
+            {
+                keywordPairMap[pairKey] = ordered[0].Key;
+            }
         }
 
         Dictionary<string, string> safePhraseMap = new(StringComparer.Ordinal);
@@ -88,7 +175,24 @@ public static partial class CsdLocalizer
             safePhraseMap[tw] = counts.OrderByDescending(kv => kv.Value).First().Key;
         }
 
-        return new OfficialCsdGlossary(keywordMap, safePhraseMap);
+        return new OfficialCsdGlossary(keywordMap, safePhraseMap, keywordPairMap);
+    }
+
+    public static string BuildKeywordPairKey(string keyword, string tcDisplayLabel)
+        => string.Concat(keyword.Trim(), "\u001F", tcDisplayLabel.Trim());
+
+    private static bool HasPolarityConflict(string a, string b)
+    {
+        bool aNeg = StartsWithNegation(a);
+        bool bNeg = StartsWithNegation(b);
+        return aNeg != bNeg;
+    }
+
+    private static bool StartsWithNegation(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return false;
+        char c = s[0];
+        return c is '非' or '未' or '无' or '無' or '不';
     }
 
     public static (byte[] PatchedBytes, CsdMergeStats Stats) LocalizeToTraditionalSlot(
@@ -269,9 +373,9 @@ public static partial class CsdLocalizer
         return hasCjk;
     }
 
-    private static Dictionary<string, string> ExtractKeywordsFromLines(List<string> lines)
+    private static List<(string Keyword, string Label)> ExtractKeywordOccurrencesFromLines(List<string> lines)
     {
-        Dictionary<string, string> map = new(StringComparer.Ordinal);
+        List<(string Keyword, string Label)> list = [];
         foreach (string line in lines)
         {
             foreach (Match qm in QuotedStringRegex().Matches(line))
@@ -279,16 +383,16 @@ public static partial class CsdLocalizer
                 string inner = qm.Groups[1].Value;
                 foreach (Match km in KeywordTagRegex().Matches(inner))
                 {
-                    string kw = km.Groups[1].Value;
+                    string kw = km.Groups[1].Value.Trim();
                     string label = km.Groups[2].Value.Trim();
-                    if (!string.IsNullOrEmpty(kw) && !string.IsNullOrEmpty(label) && !map.ContainsKey(kw))
+                    if (!string.IsNullOrEmpty(kw) && !string.IsNullOrEmpty(label))
                     {
-                        map[kw] = label;
+                        list.Add((kw, label));
                     }
                 }
             }
         }
-        return map;
+        return list;
     }
 
     private sealed class CsdBlock
