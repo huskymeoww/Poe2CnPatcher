@@ -402,7 +402,7 @@ public static class GgpkPatcher
             verifySample.ExpectedBytes);
 
         Console.WriteLine($"[完成] 注入并回读自检全部通过！已替换 {replacedCount} 个汉化文件（未向 Bundles2 一级目录新增任何文件/文件夹）。");
-        Console.WriteLine("[提示] 请正常启动游戏，在登录界面右上角或 设置 -> 界面 -> 语言 中选择「繁體中文」即可显示简体中文与国服字体。");
+        Console.WriteLine("[提示] 请正常启动游戏，在登录界面右上角或 设置 -> 界面 -> 语言 中选择「繁體中文」即可显示简体中文与所选字体。");
         return replacedCount;
     }
 
@@ -769,7 +769,7 @@ public static class GgpkPatcher
             verifySample.ExpectedBytes);
 
         Console.WriteLine($"[完成] 散包注入并回读自检全部通过！已替换 {replacedCount} 个汉化文件（未向 Bundles2 新增任何额外文件）。");
-        Console.WriteLine("[提示] 请正常通过 Steam / Epic 启动游戏，在登录界面右上角或 设置 -> 界面 -> 语言 中选择「繁體中文」即可显示简体中文与国服字体。");
+        Console.WriteLine("[提示] 请正常通过 Steam / Epic 启动游戏，在登录界面右上角或 设置 -> 界面 -> 语言 中选择「繁體中文」即可显示简体中文与所选字体。");
         return replacedCount;
     }
 

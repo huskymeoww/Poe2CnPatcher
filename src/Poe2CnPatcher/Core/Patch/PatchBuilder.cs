@@ -26,6 +26,8 @@ public sealed class PatchBuildOptions
 
     public bool PatchUiFontSettings { get; init; } = true;
 
+    public UiFontOptions FontOptions { get; init; } = UiFontOptions.Default;
+
     public bool AutoDownloadSchema { get; init; } = true;
 }
 
@@ -48,6 +50,8 @@ public sealed class PatchBuildReport
     public int CsdBlocksFromBuiltinSc { get; set; }
     public int CsdBlocksFromFallback { get; set; }
     public bool UiFontSettingsPatched { get; set; }
+    public string FontSetting { get; set; } = string.Empty;
+    public string? CustomFontSlotPath { get; set; }
     public int TotalFilesInPatchZip { get; set; }
     public List<DatMergeStats> TableDetails { get; set; } = [];
 }
@@ -171,10 +175,11 @@ public static class PatchBuilder
         Dictionary<string, byte[]> patchFiles = new(StringComparer.OrdinalIgnoreCase);
         PatchBuildReport report = new()
         {
-            Mode = cnSource != null ? "CN-Source 精确合并模式（缺失项自动兜底）" : "Offline 离线构建模式（原生官简 CSD + 国服字体 + 术语词典转换）",
+            Mode = cnSource != null ? "CN-Source 精确合并模式（缺失项自动兜底）" : "Offline 离线构建模式（原生官简 CSD + 术语词典转换）",
             CnSourceDescription = cnSource?.SourceKind,
             TargetGgpkPath = target.DisplayPath,
             OutputZipPath = options.OutputZipPath,
+            FontSetting = options.PatchUiFontSettings ? (options.FontOptions ?? UiFontOptions.Default).Describe() : "未修改字体配置",
             AutoExtractedGlossaryTerms = autoGlossary.KeywordToCnLabel.Count + autoGlossary.SafePhraseTwToCn.Count
         };
 
@@ -225,16 +230,26 @@ public static class PatchBuilder
         if (options.PatchUiFontSettings && intlTcUiXml != null)
         {
             byte[]? tencentXml = cnSource?.UiSettingsTencentXml ?? intlTencentUiXml;
-            if (tencentXml != null)
+            UiFontPatchPlan fontPlan = UiSettingsLocalizer.BuildUiFontPatchPlan(
+                intlTcUiXml,
+                tencentXml,
+                assetPath => existingAssetsLower.Contains(assetPath),
+                options.FontOptions);
+
+            report.FontSetting = fontPlan.AppliedDescription;
+            if (fontPlan.PatchedUiXmlBytes != null)
             {
-                byte[] patchedUi = UiSettingsLocalizer.BuildSimplifiedUiSettings(
-                    intlTcUiXml,
-                    tencentXml,
-                    assetPath => existingAssetsLower.Contains(assetPath));
-                patchFiles["metadata/ui/uisettings.traditional chinese.xml"] = patchedUi;
+                patchFiles["metadata/ui/uisettings.traditional chinese.xml"] = fontPlan.PatchedUiXmlBytes;
                 report.UiFontSettingsPatched = true;
-                Console.WriteLine("[构建] 已将国服方正筑紫明朝 + 思源黑体 UI 字体配置融合至 uisettings.traditional chinese.xml");
             }
+
+            if (!string.IsNullOrWhiteSpace(fontPlan.CustomFontSlotPath) && fontPlan.CustomFontBytes != null)
+            {
+                patchFiles[fontPlan.CustomFontSlotPath] = fontPlan.CustomFontBytes;
+                report.CustomFontSlotPath = fontPlan.CustomFontSlotPath;
+            }
+
+            Console.WriteLine($"[构建] UI 字体方案: {fontPlan.AppliedDescription}");
         }
 
         string? outDir = Path.GetDirectoryName(Path.GetFullPath(options.OutputZipPath));
@@ -275,6 +290,115 @@ public static class PatchBuilder
 
         Console.WriteLine($"[完成] 补丁包已生成: {options.OutputZipPath} ({new FileInfo(options.OutputZipPath).Length / 1024.0 / 1024.0:F2} MB, 共 {patchFiles.Count} 个文件, 耗时 {report.ElapsedSeconds}s)");
         return report;
+    }
+
+    public static UiFontPatchPlan PrepareBuiltPatchZipWithFontOverride(
+        string targetClientPath,
+        string sourcePatchZipPath,
+        string outputZipPath,
+        UiFontOptions fontOptions)
+    {
+        ClientTarget target = ClientTarget.Resolve(targetClientPath);
+        byte[]? intlTcUiXml = null;
+        byte[]? intlTencentUiXml = null;
+        HashSet<string> existingAssetsLower = new(StringComparer.OrdinalIgnoreCase);
+
+        using (ClientIndexSession session = target.OpenReadOnly())
+        {
+            session.Index.ParsePaths();
+            List<ManagedFileRecord> toExtract = [];
+
+            foreach (ManagedFileRecord rec in session.Index.Files.Values)
+            {
+                if (rec.Path == null) continue;
+                string p = rec.Path.ToLowerInvariant();
+                if (p.StartsWith("art/2dart/fonts/", StringComparison.Ordinal))
+                {
+                    existingAssetsLower.Add(p);
+                }
+                else if (p is "metadata/ui/uisettings.traditional chinese.xml" or "metadata/ui/uisettings.tencent.xml")
+                {
+                    toExtract.Add(rec);
+                }
+            }
+
+            session.Index.Extract(toExtract, (rec, data) =>
+            {
+                if (rec.Path == null) return;
+                string p = rec.Path.ToLowerInvariant();
+                if (p == "metadata/ui/uisettings.traditional chinese.xml")
+                {
+                    intlTcUiXml = data;
+                }
+                else if (p == "metadata/ui/uisettings.tencent.xml")
+                {
+                    intlTencentUiXml = data;
+                }
+            });
+        }
+
+        if (intlTcUiXml == null)
+        {
+            throw new InvalidDataException("未在目标客户端中找到 metadata/ui/uisettings.traditional chinese.xml，无法重打字体配置。");
+        }
+
+        UiFontPatchPlan fontPlan = UiSettingsLocalizer.BuildUiFontPatchPlan(
+            intlTcUiXml,
+            intlTencentUiXml,
+            assetPath => existingAssetsLower.Contains(assetPath),
+            fontOptions);
+
+        string? outDir = Path.GetDirectoryName(Path.GetFullPath(outputZipPath));
+        if (!string.IsNullOrEmpty(outDir))
+        {
+            Directory.CreateDirectory(outDir);
+        }
+        if (File.Exists(outputZipPath))
+        {
+            File.Delete(outputZipPath);
+        }
+
+        HashSet<string> excludedSlots = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "metadata/ui/uisettings.traditional chinese.xml"
+        };
+        foreach (var candidate in UiSettingsLocalizer.CustomFontSlotCandidates)
+        {
+            excludedSlots.Add(candidate.NormalizedLowerPath);
+        }
+
+        using (ZipArchive srcArchive = ZipFile.OpenRead(sourcePatchZipPath))
+        using (ZipArchive dstArchive = ZipFile.Open(outputZipPath, ZipArchiveMode.Create))
+        {
+            foreach (ZipArchiveEntry entry in srcArchive.Entries)
+            {
+                if (entry.Length == 0 || string.IsNullOrEmpty(entry.Name)) continue;
+                string normalized = entry.FullName.Replace('\\', '/').TrimStart('/').ToLowerInvariant();
+                if (excludedSlots.Contains(normalized)) continue;
+
+                ZipArchiveEntry dstEntry = dstArchive.CreateEntry(normalized, CompressionLevel.Optimal);
+                using Stream srcStream = entry.Open();
+                using Stream dstStream = dstEntry.Open();
+                srcStream.CopyTo(dstStream);
+            }
+
+            if (fontPlan.PatchedUiXmlBytes != null)
+            {
+                ZipArchiveEntry xmlEntry = dstArchive.CreateEntry("metadata/ui/uisettings.traditional chinese.xml", CompressionLevel.Optimal);
+                using Stream dstStream = xmlEntry.Open();
+                dstStream.Write(fontPlan.PatchedUiXmlBytes, 0, fontPlan.PatchedUiXmlBytes.Length);
+            }
+
+            if (!string.IsNullOrWhiteSpace(fontPlan.CustomFontSlotPath) && fontPlan.CustomFontBytes != null)
+            {
+                ZipArchiveEntry fontEntry = dstArchive.CreateEntry(fontPlan.CustomFontSlotPath, CompressionLevel.Optimal);
+                using Stream dstStream = fontEntry.Open();
+                dstStream.Write(fontPlan.CustomFontBytes, 0, fontPlan.CustomFontBytes.Length);
+            }
+        }
+
+        Console.WriteLine($"[构建] 已为补丁包应用 UI 字体方案: {fontPlan.AppliedDescription}");
+        return fontPlan;
     }
 
     private static Task<DatSchemaRegistry?> LoadOrFetchSchemaAsync(string? schemaPath, bool autoDownload)
@@ -322,7 +446,7 @@ public static class PatchBuilder
             ? new HttpClient(httpHandler, disposeHandler: false)
             : new HttpClient();
         http.Timeout = Timeout.InfiniteTimeSpan;
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("Poe2CnPatcher/1.5");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("Poe2CnPatcher/1.6");
 
         int preferredIndex = -1;
 

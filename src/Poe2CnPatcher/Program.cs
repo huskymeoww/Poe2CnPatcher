@@ -3,6 +3,7 @@ using Poe2CnPatcher.Core;
 using Poe2CnPatcher.Core.Bundles;
 using Poe2CnPatcher.Core.Patch;
 using Poe2CnPatcher.Core.Source;
+using Poe2CnPatcher.Core.Ui;
 
 Console.OutputEncoding = Encoding.UTF8;
 OodleResolver.Register();
@@ -20,6 +21,7 @@ static async Task<int> RunInteractiveMenuAsync()
     string? defaultGlossary = File.Exists(Path.Combine(baseDir, "custom-glossary.json"))
         ? Path.Combine(baseDir, "custom-glossary.json")
         : null;
+    UiFontOptions selectedFont = UiFontOptions.Default;
 
     while (true)
     {
@@ -29,8 +31,9 @@ static async Task<int> RunInteractiveMenuAsync()
 
         Console.WriteLine();
         Console.WriteLine("=================================================================");
-        Console.WriteLine("  Poe2CnPatcher v1.5.2 - 《流放之路2》国际服简中汉化工具");
+        Console.WriteLine("  Poe2CnPatcher v1.6.0 - 《流放之路2》国际服简中汉化工具");
         Console.WriteLine("=================================================================");
+        PrintProjectBanner();
         if (primaryIntl != null)
         {
             string extra = detected.InternationalClients.Count > 1
@@ -51,6 +54,7 @@ static async Task<int> RunInteractiveMenuAsync()
             ? $"  汉化包 : {importablePacks[0].Path}" + (importablePacks.Count > 1 ? $"（共 {importablePacks.Count} 个）" : string.Empty)
             : $"  汉化包 : 未发现（把 {packFileName} 放在程序同级目录即可自动识别）");
 
+        Console.WriteLine($"  字体   : {selectedFont.Describe()}");
         Console.WriteLine($"  运行库 : {OodleCodec.ActiveEngineSummary}");
 
         if (defaultGlossary != null)
@@ -64,7 +68,8 @@ static async Task<int> RunInteractiveMenuAsync()
         Console.WriteLine("  [3] 离线汉化（无需国服，仅繁转简）");
         Console.WriteLine("  [4] 还原官方原版");
         Console.WriteLine($"  [5] 导出国服汉化包（生成 {packFileName} 分享给他人）");
-        Console.WriteLine("  [6] 刷新检测路径");
+        Console.WriteLine("  [6] 字体设置（国服 / 国际服 / 拖入自定义字体）");
+        Console.WriteLine("  [7] 刷新检测路径");
         Console.WriteLine("  [0] 退出");
         Console.WriteLine("-----------------------------------------------------------------");
         Console.Write("请输入编号并按 Enter: ");
@@ -86,8 +91,11 @@ static async Task<int> RunInteractiveMenuAsync()
                     if (client == null) break;
                     string? cnSrc = PromptCnSource(detected.CnSources, allowZip: true);
                     if (cnSrc == null) break;
-                    if (!ConfirmRisk("即将写入国服简中汉化（自动备份原版，请先关闭游戏）")) break;
-                    await BuildAndApplyInTempAsync(client, cnSrc, defaultGlossary);
+                    UiFontOptions? chosenFont = PromptFontOptions(selectedFont);
+                    if (chosenFont == null) break;
+                    selectedFont = chosenFont;
+                    if (!ConfirmRisk($"即将写入国服简中汉化，字体：{selectedFont.Describe()}（自动备份原版，请先关闭游戏）")) break;
+                    await BuildAndApplyInTempAsync(client, cnSrc, defaultGlossary, selectedFont);
                     break;
                 }
                 case "2":
@@ -99,15 +107,18 @@ static async Task<int> RunInteractiveMenuAsync()
                         importablePacks,
                         ValidateAnyPackZip);
                     if (zip == null) break;
+                    UiFontOptions? chosenFont = PromptFontOptions(selectedFont);
+                    if (chosenFont == null) break;
+                    selectedFont = chosenFont;
 
-                    if (!ConfirmRisk("即将导入汉化包（自动备份原版，请先关闭游戏）")) break;
+                    if (!ConfirmRisk($"即将导入汉化包，字体：{selectedFont.Describe()}（自动备份原版，请先关闭游戏）")) break;
                     if (CnDataSource.ClassifyZip(zip) == PackZipKind.CnSourcePack)
                     {
-                        await BuildAndApplyInTempAsync(client, zip, defaultGlossary);
+                        await BuildAndApplyInTempAsync(client, zip, defaultGlossary, selectedFont);
                     }
                     else
                     {
-                        GgpkPatcher.ApplyPatchZip(client, zip);
+                        ApplyBuiltPatchWithFont(client, zip, selectedFont);
                     }
                     break;
                 }
@@ -115,8 +126,11 @@ static async Task<int> RunInteractiveMenuAsync()
                 {
                     string? client = PromptClient(detected.InternationalClients);
                     if (client == null) break;
-                    if (!ConfirmRisk("即将写入离线汉化（自动备份原版，请先关闭游戏）")) break;
-                    await BuildAndApplyInTempAsync(client, cnSourcePath: null, defaultGlossary);
+                    UiFontOptions? chosenFont = PromptFontOptions(selectedFont);
+                    if (chosenFont == null) break;
+                    selectedFont = chosenFont;
+                    if (!ConfirmRisk($"即将写入离线汉化，字体：{selectedFont.Describe()}（自动备份原版，请先关闭游戏）")) break;
+                    await BuildAndApplyInTempAsync(client, cnSourcePath: null, defaultGlossary, selectedFont);
                     break;
                 }
                 case "4":
@@ -149,6 +163,17 @@ static async Task<int> RunInteractiveMenuAsync()
                 }
                 case "6":
                 {
+                    UiFontOptions? chosenFont = PromptFontOptions(selectedFont);
+                    if (chosenFont != null)
+                    {
+                        selectedFont = chosenFont;
+                        Console.WriteLine($"[完成] 当前字体已设为：{selectedFont.Describe()}");
+                        Console.WriteLine("[提示] 执行 [1] / [2] / [3] 汉化时将自动应用此字体。");
+                    }
+                    break;
+                }
+                case "7":
+                {
                     detected = GamePathDetector.DetectAll(baseDir);
                     OodleCodec.EnsureInitialized(forceRefresh: true);
                     oodleInfo = OodleCodec.ActiveOfficialDllInfo;
@@ -172,7 +197,11 @@ static async Task<int> RunInteractiveMenuAsync()
     }
 }
 
-static async Task BuildAndApplyInTempAsync(string clientPath, string? cnSourcePath, string? glossaryPath)
+static async Task BuildAndApplyInTempAsync(
+    string clientPath,
+    string? cnSourcePath,
+    string? glossaryPath,
+    UiFontOptions fontOptions)
 {
     GgpkPatcher.EnsureGameNotRunning();
     GgpkPatcher.RestoreIfCurrentlyPatched(clientPath);
@@ -187,7 +216,8 @@ static async Task BuildAndApplyInTempAsync(string clientPath, string? cnSourcePa
             TargetGgpkPath = clientPath,
             CnSourcePath = cnSourcePath,
             OutputZipPath = tempZip,
-            CustomGlossaryPath = glossaryPath
+            CustomGlossaryPath = glossaryPath,
+            FontOptions = fontOptions
         });
         GgpkPatcher.ApplyPatchZip(clientPath, tempZip);
     }
@@ -203,6 +233,212 @@ static async Task BuildAndApplyInTempAsync(string clientPath, string? cnSourcePa
         catch
         {
         }
+    }
+}
+
+static void ApplyBuiltPatchWithFont(string clientPath, string sourcePatchZipPath, UiFontOptions fontOptions)
+{
+    GgpkPatcher.EnsureGameNotRunning();
+    GgpkPatcher.RestoreIfCurrentlyPatched(clientPath);
+
+    string tempDir = Path.Combine(Path.GetTempPath(), "Poe2CnPatcher", "font_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tempDir);
+    string tempZip = Path.Combine(tempDir, "patched-with-font.zip");
+    try
+    {
+        PatchBuilder.PrepareBuiltPatchZipWithFontOverride(clientPath, sourcePatchZipPath, tempZip, fontOptions);
+        GgpkPatcher.ApplyPatchZip(clientPath, tempZip);
+    }
+    finally
+    {
+        try
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+}
+
+static UiFontOptions? PromptFontOptions(UiFontOptions current)
+{
+    string Tag(UiFontPreset preset) => current.Preset == preset ? " [当前]" : string.Empty;
+
+    Console.WriteLine("选择字体方案：");
+    Console.WriteLine($"  1. 国服字体（方正筑紫老明朝，古典宋体）{Tag(UiFontPreset.ChinaOfficialMincho)}");
+    Console.WriteLine($"  2. 国际服简体字体（思源黑体 Noto Sans SC，清晰锐利）{Tag(UiFontPreset.InternationalNotoSansSc)}");
+    Console.WriteLine($"  3. 国际服原版字体（思源黑体 Noto Sans CJK TC，保持原版）{Tag(UiFontPreset.InternationalOriginalTc)}");
+    string customSuffix = current.Preset == UiFontPreset.CustomFontFile
+        ? $" [当前: {Path.GetFileName(current.CustomFontPath)}]"
+        : string.Empty;
+    Console.WriteLine($"  4. 自定义字体（支持将 .ttf / .otf / .ttc 拖入窗口）{customSuffix}");
+
+    for (int attempt = 0; attempt < 5; attempt++)
+    {
+        Console.Write("回车保持当前 / 输入 1-4 / 直接拖入字体文件（q 取消）: ");
+        string raw = CleanInput(Console.ReadLine());
+        if (raw.Equals("q", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("[提示] 已取消。");
+            return null;
+        }
+
+        if (raw.Length == 0 || raw.Equals("y", StringComparison.OrdinalIgnoreCase) || raw.Equals("yes", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"[已选择] {current.Describe()}");
+            return current;
+        }
+
+        switch (raw)
+        {
+            case "1":
+            {
+                UiFontOptions opt = UiFontOptions.ChinaOfficial();
+                Console.WriteLine($"[已选择] {opt.Describe()}");
+                return opt;
+            }
+            case "2":
+            {
+                UiFontOptions opt = UiFontOptions.InternationalSimplified();
+                Console.WriteLine($"[已选择] {opt.Describe()}");
+                return opt;
+            }
+            case "3":
+            {
+                UiFontOptions opt = UiFontOptions.InternationalOriginal();
+                Console.WriteLine($"[已选择] {opt.Describe()}");
+                return opt;
+            }
+            case "4":
+            {
+                UiFontOptions? custom = PromptCustomFontFile(current);
+                if (custom != null)
+                {
+                    return custom;
+                }
+                continue;
+            }
+            default:
+            {
+
+                (UiFontOptions? customOpt, string? error) = TryResolveCustomFontInput(raw);
+                if (customOpt != null)
+                {
+                    return customOpt;
+                }
+                Console.WriteLine($"[无效] {error}");
+                break;
+            }
+        }
+    }
+
+    Console.WriteLine("[提示] 多次输入无效，已返回主菜单。");
+    return null;
+}
+
+static UiFontOptions? PromptCustomFontFile(UiFontOptions current)
+{
+    for (int attempt = 0; attempt < 5; attempt++)
+    {
+        string hint = current.Preset == UiFontPreset.CustomFontFile && !string.IsNullOrWhiteSpace(current.CustomFontPath)
+            ? $"请拖入字体文件（.ttf / .otf / .ttc），回车复用 {Path.GetFileName(current.CustomFontPath)}（q 取消）: "
+            : "请将自定义字体文件（.ttf / .otf / .ttc）拖入此窗口后回车（q 取消）: ";
+        Console.Write(hint);
+
+        string raw = CleanInput(Console.ReadLine());
+        if (raw.Equals("q", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("[提示] 已取消自定义字体选择。");
+            return null;
+        }
+
+        if (raw.Length == 0 && current.Preset == UiFontPreset.CustomFontFile && !string.IsNullOrWhiteSpace(current.CustomFontPath))
+        {
+            raw = current.CustomFontPath;
+        }
+
+        (UiFontOptions? customOpt, string? error) = TryResolveCustomFontInput(raw);
+        if (customOpt != null)
+        {
+            return customOpt;
+        }
+        Console.WriteLine($"[无效] {error}");
+    }
+
+    return null;
+}
+
+static (UiFontOptions? Options, string? Error) TryResolveCustomFontInput(string rawPath)
+{
+    if (string.IsNullOrWhiteSpace(rawPath))
+    {
+        return (null, "请输入有效编号 (1-4) 或拖入 .ttf / .otf / .ttc 字体文件。");
+    }
+
+    string targetPath = rawPath;
+    if (Directory.Exists(targetPath))
+    {
+        string? firstFont = Directory.EnumerateFiles(targetPath)
+            .FirstOrDefault(FontMetadataReader.HasSupportedExtension);
+        if (firstFont == null)
+        {
+            return (null, $"该目录下未找到 .ttf / .otf / .ttc 字体文件: {targetPath}");
+        }
+        targetPath = firstFont;
+    }
+
+    if (!File.Exists(targetPath))
+    {
+        return (null, $"未找到字体文件（或无效选项）: {rawPath}");
+    }
+
+    string fullPath = Path.GetFullPath(targetPath);
+    try
+    {
+        FontMetadata meta = FontMetadataReader.ReadFromFile(fullPath);
+        string nameDisplay = !string.IsNullOrWhiteSpace(meta.LocalizedFamilyName)
+            && !string.Equals(meta.LocalizedFamilyName, meta.FamilyName, StringComparison.OrdinalIgnoreCase)
+            ? $"{meta.FamilyName}（{meta.LocalizedFamilyName}）"
+            : meta.FamilyName;
+
+        Console.WriteLine("[字体解析]");
+        Console.WriteLine($"  文件 : {fullPath} ({meta.FileSizeBytes / 1024.0 / 1024.0:F2} MB, {meta.Format})");
+        Console.WriteLine($"  字族 : {nameDisplay}");
+        Console.WriteLine($"  简中 : {meta.SampleCjkHitCount}/{meta.SampleCjkTotalCount} 常用汉字覆盖" +
+                          (meta.HasSimplifiedChineseGlyphs ? "（完整）" : "（不足）"));
+
+        if (meta.CollectionFontCount > 1)
+        {
+            Console.WriteLine($"[提示] 该 .ttc 集合包含 {meta.CollectionFontCount} 套字体，将默认使用首套字族「{meta.FamilyName}」。");
+        }
+        if (meta.IsVariableFont)
+        {
+            Console.WriteLine("[提示] 检测到可变字体（Variable Font），若游戏内显示偏细建议改用静态 Regular/Medium 版本。");
+        }
+        if (meta.ExceedsGdiFaceNameLimit)
+        {
+            Console.WriteLine("[提示] 该字体家族名超过 31 字符，部分系统渲染接口可能回退默认字体。");
+        }
+        if (!meta.HasSimplifiedChineseGlyphs)
+        {
+            Console.WriteLine("[警告] 该字体缺少常用简体汉字字形，进游戏后中文可能回退为默认字体！");
+            if (!ConfirmRisk("仍要使用此字体"))
+            {
+                return (null, "已取消使用缺字字体，请更换包含简体中文的字体文件。");
+            }
+        }
+
+        UiFontOptions opt = UiFontOptions.CustomFile(fullPath, meta.FamilyName, meta.LocalizedFamilyName);
+        Console.WriteLine($"[已选择] {opt.Describe()}");
+        return (opt, null);
+    }
+    catch (Exception ex)
+    {
+        return (null, ex.Message);
     }
 }
 
@@ -503,6 +739,34 @@ static void PrintDetectionReport(GameDetectionResult result, ResolvedOodleInfo? 
     {
         Console.WriteLine($"  1. {oodleInfo.Path}");
         Console.WriteLine($"     来源: {oodleInfo.DiscoverySource}");
+    }
+}
+
+static void PrintProjectBanner()
+{
+    WriteColoredLine("*****************************************************************", ConsoleColor.Yellow);
+    WriteColoredLine("  本项目地址：", ConsoleColor.Yellow);
+    WriteColoredLine("  https://github.com/huskymeoww/Poe2CnPatcher    （科学上网，但更新最及时）", ConsoleColor.Cyan);
+    WriteColoredLine("  https://gitee.com/huskymeoww/poe2-cn-patcher      （国内网站，更新可能晚十几分钟）", ConsoleColor.Cyan);
+    WriteColoredLine("  建议收藏以上任一地址，出现大版本更新/出现问题时，建议看看是否有最新更新的发布（Release），使用最新的工具和汉化包", ConsoleColor.White);
+    WriteColoredLine("  >>> 始终开源免费，欢迎转载，但禁止通过收费、换取积分/关注等行为交换本工具！！ <<<", ConsoleColor.Yellow, ConsoleColor.DarkRed);
+    WriteColoredLine("*****************************************************************", ConsoleColor.Yellow);
+}
+
+static void WriteColoredLine(string text, ConsoleColor foreground, ConsoleColor? background = null)
+{
+    try
+    {
+        Console.ForegroundColor = foreground;
+        if (background.HasValue)
+        {
+            Console.BackgroundColor = background.Value;
+        }
+        Console.WriteLine(text);
+    }
+    finally
+    {
+        Console.ResetColor();
     }
 }
 
