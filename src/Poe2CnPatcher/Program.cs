@@ -7,11 +7,31 @@ using Poe2CnPatcher.Core.Source;
 using Poe2CnPatcher.Core.Ui;
 using Poe2CnPatcher.Core.Update;
 
-Console.OutputEncoding = Encoding.UTF8;
-OodleResolver.Register();
-OodleCodec.EnsureInitialized();
+try
+{
+    Console.OutputEncoding = Encoding.UTF8;
+}
+catch
+{
+}
 
-return await RunInteractiveMenuAsync();
+try
+{
+    OodleResolver.Register();
+    OodleCodec.EnsureInitialized();
+
+    return await RunInteractiveMenuAsync();
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"[致命错误] 程序启动或运行异常: {ex}");
+    if (!Console.IsInputRedirected)
+    {
+        Console.Write("按 Enter 退出...");
+        Console.ReadLine();
+    }
+    return 1;
+}
 
 static async Task<int> RunInteractiveMenuAsync()
 {
