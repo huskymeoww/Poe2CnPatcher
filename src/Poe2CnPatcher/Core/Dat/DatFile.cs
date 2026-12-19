@@ -102,6 +102,51 @@ public sealed class DatFile
         return BinaryPrimitives.ReadUInt16LittleEndian(FixedData.AsSpan(pos, 2));
     }
 
+    public int ReadInt32At(int rowIndex, int colOffset)
+    {
+        int pos = rowIndex * RowWidth + colOffset;
+        return BinaryPrimitives.ReadInt32LittleEndian(FixedData.AsSpan(pos, 4));
+    }
+
+    public byte ReadByteAt(int rowIndex, int colOffset)
+    {
+        int pos = rowIndex * RowWidth + colOffset;
+        return FixedData[pos];
+    }
+
+    public bool TryReadForeignRowArraySafe(int rowIndex, int colOffset, out ulong[] targetRows)
+    {
+        targetRows = [];
+        if (colOffset < 0 || colOffset + 16 > RowWidth)
+        {
+            return false;
+        }
+
+        int pos = rowIndex * RowWidth + colOffset;
+        ulong count = BinaryPrimitives.ReadUInt64LittleEndian(FixedData.AsSpan(pos, 8));
+        ulong arrayOffset = BinaryPrimitives.ReadUInt64LittleEndian(FixedData.AsSpan(pos + 8, 8));
+
+        if (count == 0)
+        {
+            return true;
+        }
+
+        if (count > 4096 || arrayOffset > (ulong)VarData.Length || count * 16 > (ulong)VarData.Length - arrayOffset)
+        {
+            return false;
+        }
+
+        ulong[] result = new ulong[(int)count];
+        int basePos = (int)arrayOffset;
+        for (int i = 0; i < (int)count; i++)
+        {
+            result[i] = BinaryPrimitives.ReadUInt64LittleEndian(VarData.AsSpan(basePos + i * 16, 8));
+        }
+
+        targetRows = result;
+        return true;
+    }
+
     public string ReadString(int rowIndex, int colOffset)
     {
         ulong varOffset = ReadUInt64At(rowIndex, colOffset);

@@ -369,6 +369,12 @@ public static class DatMerger
             && tableSchema.RowWidth == tcDat.RowWidth
             && tableSchema.RowWidth == cnDat.RowWidth)
         {
+            Dictionary<int, int>? intPkMap = TryBuildUniqueScalarIntegerKeyRowMapping(tcDat, cnDat, tableSchema);
+            if (intPkMap != null && intPkMap.Count > 0)
+            {
+                return intPkMap;
+            }
+
             if (mergeContext != null)
             {
                 Dictionary<int, int>? fkMap = TryBuildUniqueForeignKeyRowMapping(tcDat, cnDat, tableSchema, schemaRegistry, mergeContext);
@@ -381,7 +387,10 @@ public static class DatMerger
             Dictionary<int, int>? compositeMap = TryBuildCompositeStableKeyRowMapping(tcDat, intlAnalysis, cnDat, tableSchema, schemaRegistry, mergeContext);
             if (compositeMap != null && compositeMap.Count > 0)
             {
-                return compositeMap;
+                if (cnDat.RowCount != tcDat.RowCount || compositeMap.Count * 10 >= tcDat.RowCount * 8)
+                {
+                    return compositeMap;
+                }
             }
         }
 
@@ -395,6 +404,80 @@ public static class DatMerger
 
         return map;
     }
+
+    private static Dictionary<int, int>? TryBuildUniqueScalarIntegerKeyRowMapping(
+        DatFile tcDat,
+        DatFile cnDat,
+        ResolvedTableSchema tableSchema)
+    {
+        List<ResolvedColumn> candidates = tableSchema.Columns
+            .Where(c => !c.IsArray
+                        && !c.IsInterval
+                        && !c.IsLocalized
+                        && c.Type is "i32" or "u32" or "i64" or "u64" or "i16" or "u16"
+                        && (c.IsUnique || c.Name.Equals("Id", StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(c => c.Name.Equals("Id", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+            .ThenByDescending(c => c.IsUnique ? 1 : 0)
+            .ThenBy(c => c.Offset)
+            .ToList();
+
+        foreach (ResolvedColumn col in candidates)
+        {
+            Dictionary<long, int> intlCounts = new(tcDat.RowCount);
+            long[] intlVals = new long[tcDat.RowCount];
+            for (int r = 0; r < tcDat.RowCount; r++)
+            {
+                long v = ReadScalarIntegerValue(tcDat, r, col);
+                intlVals[r] = v;
+                intlCounts[v] = intlCounts.TryGetValue(v, out int c) ? c + 1 : 1;
+            }
+
+            if (intlCounts.Count * 10 < tcDat.RowCount * 9)
+            {
+                continue;
+            }
+
+            Dictionary<long, int> cnCounts = new(cnDat.RowCount);
+            Dictionary<long, int> cnValToRow = new(cnDat.RowCount);
+            for (int r = 0; r < cnDat.RowCount; r++)
+            {
+                long v = ReadScalarIntegerValue(cnDat, r, col);
+                cnCounts[v] = cnCounts.TryGetValue(v, out int c) ? c + 1 : 1;
+                cnValToRow[v] = r;
+            }
+
+            Dictionary<int, int> map = new(tcDat.RowCount);
+            for (int r = 0; r < tcDat.RowCount; r++)
+            {
+                long v = intlVals[r];
+                if (intlCounts[v] == 1 && cnCounts.TryGetValue(v, out int cnCnt) && cnCnt == 1)
+                {
+                    map[r] = cnValToRow[v];
+                }
+            }
+
+            int minRequired = Math.Max(1, Math.Min(10, Math.Min(tcDat.RowCount, cnDat.RowCount) / 4));
+            if (map.Count >= minRequired)
+            {
+                return map;
+            }
+        }
+
+        return null;
+    }
+
+    private static long ReadScalarIntegerValue(DatFile dat, int row, ResolvedColumn col)
+        => col.Type switch
+        {
+            "bool" or "u8" => dat.ReadByteAt(row, col.Offset),
+            "i8" => (sbyte)dat.ReadByteAt(row, col.Offset),
+            "u16" => dat.ReadUInt16At(row, col.Offset),
+            "i16" => (short)dat.ReadUInt16At(row, col.Offset),
+            "u32" => dat.ReadUInt32At(row, col.Offset),
+            "i32" or "enumrow" => dat.ReadInt32At(row, col.Offset),
+            "i64" or "u64" => unchecked((long)dat.ReadUInt64At(row, col.Offset)),
+            _ => 0
+        };
 
     private static Dictionary<int, int>? TryBuildUniqueForeignKeyRowMapping(
         DatFile tcDat,
@@ -477,17 +560,24 @@ public static class DatMerger
         DatMergeContext? mergeContext)
     {
         List<(int Offset, string[] IntlRefKeys, string[] CnRefKeys)> fkParts = [];
+        List<(int Offset, string[] IntlRefKeys, string[] CnRefKeys)> fkArrayParts = [];
+
         if (mergeContext != null)
         {
             foreach (ResolvedColumn col in tableSchema.Columns)
             {
-                if (col.IsArray || col.Type != "foreignrow" || string.IsNullOrEmpty(col.ReferencedTable)) continue;
+                if (col.Type != "foreignrow" || string.IsNullOrEmpty(col.ReferencedTable)) continue;
                 string[]? intlRef = mergeContext.GetReferencePrimaryKeys(col.ReferencedTable, schemaRegistry, isCn: false);
                 string[]? cnRef = mergeContext.GetReferencePrimaryKeys(col.ReferencedTable, schemaRegistry, isCn: true);
-                if (intlRef != null && cnRef != null)
+                if (intlRef == null || cnRef == null) continue;
+
+                if (col.IsArray)
+                {
+                    fkArrayParts.Add((col.Offset, intlRef, cnRef));
+                }
+                else
                 {
                     fkParts.Add((col.Offset, intlRef, cnRef));
-                    if (fkParts.Count >= 3) break;
                 }
             }
         }
@@ -496,67 +586,108 @@ public static class DatMerger
             .Where(c => !c.IsArray && !c.IsLocalized && c.DiffRowCount == 0 && c.NonEmptyRowCount > 0)
             .OrderByDescending(c => c.UniqueNonEmptyCount)
             .ThenBy(c => c.Offset)
-            .Take(4)
+            .Take(6)
             .Select(c => c.Offset)
             .ToList();
 
-        if (fkParts.Count == 0 && stableStringOffsets.Count == 0)
+        List<ResolvedColumn> scalarParts = tableSchema.Columns
+            .Where(c => !c.IsArray
+                        && !c.IsInterval
+                        && !c.IsLocalized
+                        && c.Type is "i32" or "u32" or "i16" or "u16" or "i8" or "u8" or "bool" or "enumrow")
+            .Take(12)
+            .ToList();
+
+        if (fkParts.Count == 0 && fkArrayParts.Count == 0 && stableStringOffsets.Count == 0)
         {
             return null;
         }
 
         string? BuildSignature(DatFile dat, int row, bool isCn)
         {
-            StringBuilder sb = new(64);
-            bool anyNonEmpty = false;
+            StringBuilder sb = new(128);
+            bool anyPrimarySignal = false;
 
             foreach (var fk in fkParts)
             {
                 string? val = ResolveForeignKeyId(dat, row, fk.Offset, isCn ? fk.CnRefKeys : fk.IntlRefKeys);
-                if (!string.IsNullOrEmpty(val)) anyNonEmpty = true;
+                if (!string.IsNullOrEmpty(val)) anyPrimarySignal = true;
                 sb.Append(val ?? string.Empty);
+                sb.Append('\u001F');
+            }
+
+            foreach (var fka in fkArrayParts)
+            {
+                string[] refKeys = isCn ? fka.CnRefKeys : fka.IntlRefKeys;
+                if (dat.TryReadForeignRowArraySafe(row, fka.Offset, out ulong[] indices) && indices.Length > 0)
+                {
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        ulong idx = indices[i];
+                        if (idx < (ulong)refKeys.Length && refKeys[(int)idx].Length > 0)
+                        {
+                            sb.Append(refKeys[(int)idx]);
+                            anyPrimarySignal = true;
+                        }
+                    }
+                }
                 sb.Append('\u001F');
             }
 
             foreach (int off in stableStringOffsets)
             {
                 string val = dat.TryReadStringSafe(row, off, out string s) ? s : string.Empty;
-                if (val.Length > 0) anyNonEmpty = true;
+                if (val.Length > 0) anyPrimarySignal = true;
                 sb.Append(val);
                 sb.Append('\u001F');
             }
 
-            return anyNonEmpty ? sb.ToString() : null;
+            foreach (ResolvedColumn sc in scalarParts)
+            {
+                sb.Append(ReadScalarIntegerValue(dat, row, sc));
+                sb.Append('\u001F');
+            }
+
+            return anyPrimarySignal ? sb.ToString() : null;
         }
 
-        Dictionary<string, int> intlSigCounts = new(tcDat.RowCount, StringComparer.Ordinal);
-        string?[] intlSigs = new string?[tcDat.RowCount];
+        Dictionary<string, List<int>> intlGroups = new(tcDat.RowCount, StringComparer.Ordinal);
         for (int r = 0; r < tcDat.RowCount; r++)
         {
             string? sig = BuildSignature(tcDat, r, isCn: false);
             if (sig == null) continue;
-            intlSigs[r] = sig;
-            intlSigCounts[sig] = intlSigCounts.TryGetValue(sig, out int c) ? c + 1 : 1;
+            if (!intlGroups.TryGetValue(sig, out List<int>? list))
+            {
+                list = [];
+                intlGroups[sig] = list;
+            }
+            list.Add(r);
         }
 
-        Dictionary<string, int> cnSigCounts = new(cnDat.RowCount, StringComparer.Ordinal);
-        Dictionary<string, int> cnSigToRow = new(cnDat.RowCount, StringComparer.Ordinal);
+        Dictionary<string, List<int>> cnGroups = new(cnDat.RowCount, StringComparer.Ordinal);
         for (int r = 0; r < cnDat.RowCount; r++)
         {
             string? sig = BuildSignature(cnDat, r, isCn: true);
             if (sig == null) continue;
-            cnSigCounts[sig] = cnSigCounts.TryGetValue(sig, out int c) ? c + 1 : 1;
-            cnSigToRow[sig] = r;
+            if (!cnGroups.TryGetValue(sig, out List<int>? list))
+            {
+                list = [];
+                cnGroups[sig] = list;
+            }
+            list.Add(r);
         }
 
         Dictionary<int, int> map = new(tcDat.RowCount);
-        for (int r = 0; r < tcDat.RowCount; r++)
+        foreach ((string sig, List<int> intlRows) in intlGroups)
         {
-            string? sig = intlSigs[r];
-            if (sig == null) continue;
-            if (intlSigCounts[sig] == 1 && cnSigCounts.TryGetValue(sig, out int cnCnt) && cnCnt == 1)
+            if (!cnGroups.TryGetValue(sig, out List<int>? cnRows)) continue;
+            if (intlRows.Count == cnRows.Count && intlRows.Count <= 8)
             {
-                map[r] = cnSigToRow[sig];
+                for (int i = 0; i < intlRows.Count; i++)
+                {
+                    map[intlRows[i]] = cnRows[i];
+                }
             }
         }
 
