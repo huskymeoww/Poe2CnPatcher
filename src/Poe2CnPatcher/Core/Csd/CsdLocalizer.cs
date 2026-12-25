@@ -435,7 +435,7 @@ public static partial class CsdLocalizer
                 continue;
             }
 
-            if (isTopLevel && current.IsDescription && !string.IsNullOrWhiteSpace(line))
+            if (isTopLevel && current.IsDescription && !string.IsNullOrWhiteSpace(line) && !IsDescriptionBodyLine(trimmed))
             {
                 blocks.Add(current);
                 current = new CsdBlock { IsDescription = false };
@@ -482,6 +482,12 @@ public static partial class CsdLocalizer
 
     private static bool IsLangHeader(string trimmed)
         => trimmed.StartsWith("lang \"", StringComparison.Ordinal) && trimmed.EndsWith('"');
+
+    private static bool IsDescriptionBodyLine(string trimmed)
+        => trimmed.Length > 0
+           && (char.IsAsciiDigit(trimmed[0])
+               || trimmed[0] is '#' or '"' or '!' or '-'
+               || IsLangHeader(trimmed));
 
     public static (string Text, Encoding Encoding, string LineEnding) DecodeWithMetadata(byte[] bytes)
     {

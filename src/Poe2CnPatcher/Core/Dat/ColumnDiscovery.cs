@@ -69,7 +69,7 @@ public static class ColumnDiscovery
                 if (col.Type != "string") continue;
                 var stats = InspectSingleTableColumn(dat, col.Offset, col.IsArray, strictHeuristic: false);
                 if (!stats.Valid) continue;
-                bool isPk = !col.IsArray && !col.IsLocalized &&
+                bool isPk = !col.IsArray && !col.IsLocalized && !stats.HasCommonCjk &&
                             (col.IsUnique || col.Name.Equals("Id", StringComparison.OrdinalIgnoreCase));
                 cols.Add(new DetectedStringColumn(
                     col.Offset, col.IsArray, col.Name,
@@ -114,7 +114,8 @@ public static class ColumnDiscovery
                      && (col.IsUnique || isIdName)
                      && stats.UniqueCount > 0;
 
-            bool isLocalized = !col.IsFilePath && !isPk && !isIdName
+            bool isLocalized = !col.IsFilePath && !isPk
+                            && (!isIdName || (stats.DiffCount > 0 && stats.HasCommonCjkInTarget))
                             && (stats.DiffCount > 0 || (col.IsLocalized && stats.HasCommonCjkInTarget));
 
             allCols.Add(new DetectedStringColumn(
@@ -214,7 +215,8 @@ public static class ColumnDiscovery
             bool isIdHint = hint != null && (hint.Name.Equals("Id", StringComparison.OrdinalIgnoreCase)
                                           || hint.Name.Equals("Key", StringComparison.OrdinalIgnoreCase));
 
-            bool isLocalized = !isFilePath && !isMetadataId && !isIdHint
+            bool isLocalized = !isFilePath && !isMetadataId
+                            && (!isIdHint || stats.HasCommonCjkInTarget)
                             && stats.DiffCount > 0
                             && stats.TargetNonEmptyCount > 0
                             && stats.HasCommonCjkInTarget;

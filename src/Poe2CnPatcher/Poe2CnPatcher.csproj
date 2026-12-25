@@ -8,7 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyTitle>Poe2CnPatcher</AssemblyTitle>
     <Product>流放之路2国际服简体中文汉化补丁工具</Product>
-    <Version>1.6.4</Version>
+    <Version>1.6.5</Version>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
